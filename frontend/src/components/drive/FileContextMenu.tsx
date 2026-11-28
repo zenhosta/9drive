@@ -1,4 +1,4 @@
-import { Copy, Download, Edit3, Eye, FolderInput, Info, Link2, Trash2, UserPlus } from 'lucide-react'
+import { Copy, Download, Edit3, Eye, FolderInput, Info, Link2, Star, Trash2, UserPlus } from 'lucide-react'
 import type { FileItem } from '@/data/drive-data'
 
 type Props = {
@@ -11,6 +11,7 @@ type Props = {
   onRename: () => void
   onMove: () => void
   onDetails: () => void
+  onToggleStar: () => void
   onShare: () => void
   onCopyLink: () => void
   onInvite: () => void
@@ -31,7 +32,7 @@ const kindLabels: Record<string, string> = {
   doc: 'Document',
 }
 
-function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string }) {
+function MenuItem({ icon: Icon, label, onClick, danger = false, kbd, filled = false }: { icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string; filled?: boolean }) {
   return (
     <button
       type="button"
@@ -49,7 +50,7 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
           ? 'bg-red-50 text-red-500 group-hover:bg-red-100 dark:bg-red-950/30 dark:text-red-400'
           : 'bg-slate-100 text-slate-500 group-hover:bg-white group-hover:shadow-sm dark:bg-slate-800 dark:text-slate-400',
       ].join(' ')}>
-        <Icon className="h-3.5 w-3.5" />
+        <Icon className={filled ? 'h-3.5 w-3.5 fill-yellow-400 text-yellow-400' : 'h-3.5 w-3.5'} />
       </span>
       <span className="flex-1 text-left">{label}</span>
       {kbd && (
@@ -61,11 +62,11 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
   )
 }
 
-export function FileContextMenu({ x, y, file, onClose, onView, onDownload, onRename, onMove, onDetails, onShare, onCopyLink, onInvite, onDelete }: Props) {
+export function FileContextMenu({ x, y, file, onClose, onView, onDownload, onRename, onMove, onDetails, onToggleStar, onShare, onCopyLink, onInvite, onDelete }: Props) {
   if (!file) return null
 
   const safeX = Math.max(12, Math.min(x, window.innerWidth - 228))
-  const safeY = Math.max(12, Math.min(y, window.innerHeight - 430))
+  const safeY = Math.max(12, Math.min(y, window.innerHeight - 480))
   const kindColor = kindColors[file.kind] ?? 'bg-slate-500'
   const kindLabel = kindLabels[file.kind] ?? 'File'
 
@@ -126,6 +127,7 @@ export function FileContextMenu({ x, y, file, onClose, onView, onDownload, onRen
           <MenuItem icon={Download} label="Download" onClick={onDownload} />
           <MenuItem icon={Edit3} label="Rename" onClick={onRename} />
           <MenuItem icon={FolderInput} label="Move to Folder" onClick={onMove} />
+          <MenuItem icon={Star} label={file.starredAt ? 'Remove Star' : 'Star It'} onClick={onToggleStar} filled={Boolean(file.starredAt)} />
           <MenuItem icon={Info} label="Details" onClick={onDetails} />
 
           <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />

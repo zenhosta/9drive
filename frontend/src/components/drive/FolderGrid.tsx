@@ -1,4 +1,4 @@
-import { MoreVertical } from 'lucide-react'
+import { MoreVertical, Star } from 'lucide-react'
 import type { MouseEvent } from 'react'
 import { Card } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
@@ -93,6 +93,7 @@ export function FolderGrid({
           >
             <MoreVertical className="h-4 w-4" />
           </button>
+          {folder.starredAt ? <Star className="absolute left-3 top-3 h-4 w-4 fill-yellow-400 text-yellow-400" aria-label="Starred" /> : null}
           <FolderVisual folder={folder} className={cn('transition group-hover:scale-110', cfg.icon)} />
           <h2 className={cn('line-clamp-2 text-center font-extrabold leading-tight', cfg.title)}>{folder.name}</h2>
           <p className={cn('line-clamp-1 text-center text-slate-500', cfg.sub)}>{folder.updated}</p>

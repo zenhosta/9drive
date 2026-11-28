@@ -1,4 +1,4 @@
-import { Copy, Edit3, FolderOpen, Scissors, Trash2, UserPlus } from 'lucide-react'
+import { Copy, Edit3, FolderOpen, Scissors, Star, Trash2, UserPlus } from 'lucide-react'
 import type { FolderItem } from '@/data/drive-data'
 
 type Props = {
@@ -7,13 +7,14 @@ type Props = {
   folder: FolderItem | null
   onClose: () => void
   onCut: () => void
+  onToggleStar: () => void
   onRename: () => void
   onInvite: () => void
   onCopyLink: () => void
   onDelete: () => void
 }
 
-function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string }) {
+function MenuItem({ icon: Icon, label, onClick, danger = false, kbd, filled = false }: { icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string; filled?: boolean }) {
   return (
     <button
       type="button"
@@ -31,7 +32,7 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
           ? 'bg-red-50 text-red-500 group-hover:bg-red-100 dark:bg-red-950/30 dark:text-red-400'
           : 'bg-slate-100 text-slate-500 group-hover:bg-white group-hover:shadow-sm dark:bg-slate-800 dark:text-slate-400',
       ].join(' ')}>
-        <Icon className="h-3.5 w-3.5" />
+        <Icon className={filled ? 'h-3.5 w-3.5 fill-yellow-400 text-yellow-400' : 'h-3.5 w-3.5'} />
       </span>
       <span className="flex-1 text-left">{label}</span>
       {kbd && (
@@ -43,10 +44,10 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
   )
 }
 
-export function FolderContextMenu({ x, y, folder, onClose, onCut, onRename, onInvite, onCopyLink, onDelete }: Props) {
+export function FolderContextMenu({ x, y, folder, onClose, onCut, onToggleStar, onRename, onInvite, onCopyLink, onDelete }: Props) {
   if (!folder) return null
   const safeX = Math.max(12, Math.min(x, window.innerWidth - 228))
-  const safeY = Math.max(12, Math.min(y, window.innerHeight - 280))
+  const safeY = Math.max(12, Math.min(y, window.innerHeight - 330))
 
   return (
     <>
@@ -78,6 +79,7 @@ export function FolderContextMenu({ x, y, folder, onClose, onCut, onRename, onIn
 
         {/* Actions */}
         <div className="p-1.5">
+          <MenuItem icon={Star} label={folder.starredAt ? 'Remove Star' : 'Star It'} onClick={onToggleStar} filled={Boolean(folder.starredAt)} />
           <MenuItem icon={Copy} label="Copy Link" onClick={onCopyLink} />
           <MenuItem icon={Scissors} label="Cut" onClick={onCut} kbd="⌘X" />
           <MenuItem icon={Edit3} label="Rename" onClick={onRename} />

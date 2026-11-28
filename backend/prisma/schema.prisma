@@ -216,6 +216,7 @@ model File {
   sizeBytes          BigInt           @map("size_bytes")
   checksum           String?          @db.VarChar(191)
   status             String           @default("active") @db.VarChar(32)
+  starredAt          DateTime?        @map("starred_at")
   createdAt          DateTime         @default(now()) @map("created_at")
   updatedAt          DateTime         @updatedAt @map("updated_at")
   deletedAt          DateTime?        @map("deleted_at")
@@ -279,6 +280,7 @@ model Folder {
   name               String            @db.VarChar(255)
   color              String            @default("text-blue-500") @db.VarChar(64)
   iconUrl            String?           @map("icon_url") @db.Text
+  starredAt          DateTime?         @map("starred_at")
   createdAt          DateTime          @default(now()) @map("created_at")
   updatedAt          DateTime          @updatedAt @map("updated_at")
   deletedAt          DateTime?         @map("deleted_at")

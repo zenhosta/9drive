@@ -21,8 +21,8 @@ const createSchema = z.object({
   parentId: z.string().nullable().optional(),
 })
 
-function serializeFolder(folder: { id: string; name: string; color: string; iconUrl?: string | null; parentId?: string | null; providerFolderId?: string | null; createdAt: Date; updatedAt: Date }) {
-  return { ...folder, providerFolderId: folder.providerFolderId ?? null, createdAt: folder.createdAt.toISOString(), updatedAt: folder.updatedAt.toISOString() }
+function serializeFolder(folder: { id: string; name: string; color: string; iconUrl?: string | null; parentId?: string | null; providerFolderId?: string | null; starredAt?: Date | null; createdAt: Date; updatedAt: Date }) {
+  return { ...folder, providerFolderId: folder.providerFolderId ?? null, starredAt: folder.starredAt ? folder.starredAt.toISOString() : null, createdAt: folder.createdAt.toISOString(), updatedAt: folder.updatedAt.toISOString() }
 }
 
 async function ensureProviderFolderIds(
@@ -82,11 +82,15 @@ async function ensureProviderFolderIds(
 
 folderRouter.get('/', async (req: AuthRequest, res, next) => {
   try {
-    const query = z.object({ parentId: z.string().nullable().optional(), all: z.string().optional() }).parse(req.query)
+    const query = z.object({ parentId: z.string().nullable().optional(), all: z.string().optional(), starred: z.string().optional() }).parse(req.query)
     const folders = await prisma.folder.findMany({
-      where: { userId: req.user!.id, deletedAt: null, ...(query.all === '1' ? {} : { parentId: query.parentId ?? null }) },
-      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, createdAt: true, updatedAt: true },
-      orderBy: { updatedAt: 'desc' },
+      where: {
+        userId: req.user!.id,
+        deletedAt: null,
+        ...(query.starred === '1' ? { starredAt: { not: null } } : query.all === '1' ? {} : { parentId: query.parentId ?? null }),
+      },
+      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, starredAt: true, createdAt: true, updatedAt: true },
+      orderBy: query.starred === '1' ? { starredAt: 'desc' } : { updatedAt: 'desc' },
     })
     await ensureProviderFolderIds(folders, req.user!.id)
     return res.json({ folders: folders.map(serializeFolder) })
@@ -100,7 +104,7 @@ folderRouter.get('/recent', async (req: AuthRequest, res, next) => {
     const limit = Math.min(Number(req.query.limit ?? 4), 4)
     const folders = await prisma.folder.findMany({
       where: { userId: req.user!.id, deletedAt: null },
-      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, createdAt: true, updatedAt: true },
+      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, starredAt: true, createdAt: true, updatedAt: true },
       orderBy: { updatedAt: 'desc' },
       take: limit,
     })
@@ -160,10 +164,22 @@ folderRouter.post('/', async (req: AuthRequest, res, next) => {
         providerFolderId,
         connectedAccountId: connectedAccount?.id ?? null
       },
-      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, createdAt: true, updatedAt: true },
+      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, starredAt: true, createdAt: true, updatedAt: true },
     })
     await createAuditLog(req.user!.id, 'CREATE_FOLDER', 'folder', folder.id, { name: folder.name })
     return res.status(201).json({ folder: serializeFolder(folder) })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+folderRouter.patch('/:id/star', async (req: AuthRequest, res, next) => {
+  try {
+    const body = z.object({ starred: z.boolean() }).parse(req.body)
+    const folder = await prisma.folder.findFirstOrThrow({ where: { id: String(req.params.id), userId: req.user!.id, deletedAt: null } })
+    // Keep updatedAt unchanged so starring does not move the folder to the top of Recent.
+    const updated = await prisma.folder.update({ where: { id: folder.id }, data: { starredAt: body.starred ? new Date() : null, updatedAt: folder.updatedAt } })
+    return res.json({ id: updated.id, starredAt: updated.starredAt ? updated.starredAt.toISOString() : null })
   } catch (error) {
     return next(error)
   }
@@ -246,7 +262,7 @@ folderRouter.patch('/:id', async (req: AuthRequest, res, next) => {
     if (folder.count === 0) return res.status(404).json({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found.' })
     const updated = await prisma.folder.findFirstOrThrow({
       where: { id: folderId, userId: req.user!.id },
-      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, createdAt: true, updatedAt: true },
+      select: { id: true, name: true, color: true, iconUrl: true, parentId: true, providerFolderId: true, starredAt: true, createdAt: true, updatedAt: true },
     })
     await createAuditLog(req.user!.id, 'UPDATE_FOLDER', 'folder', updated.id, { name: updated.name, updates: body })
     return res.json({ folder: serializeFolder(updated) })
