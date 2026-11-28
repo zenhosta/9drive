@@ -6,6 +6,7 @@ export type FolderItem = {
   iconUrl?: string | null
   parentId?: string | null
   providerFolderId?: string | null
+  starredAt?: string | null
 }
 
 export type FileItem = {
@@ -28,6 +29,7 @@ export type FileItem = {
   openedDate?: string
   folderId?: string | null
   folderName?: string | null
+  starredAt?: string | null
 }
 
 export const folders: FolderItem[] = [

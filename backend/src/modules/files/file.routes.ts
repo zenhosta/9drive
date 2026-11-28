@@ -41,6 +41,7 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
       q: z.string().trim().max(255).optional(),
       kind: z.enum(['image', 'video', 'pdf', 'doc', 'archive']).optional(),
       accountId: z.string().optional(),
+      starred: z.enum(['1']).optional(),
       minSize: z.coerce.number().optional(),
       maxSize: z.coerce.number().optional(),
       startDate: z.string().datetime().optional(),
@@ -61,6 +62,7 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
       ...(query.folderId ? { folderId: query.folderId } : {}),
       ...(query.q ? { name: { contains: query.q } } : {}),
       ...(query.accountId ? { connectedAccountId: query.accountId } : {}),
+      ...(query.starred ? { starredAt: { not: null } } : {}),
       ...(query.kind ? { mimeType: { in: typeFilters[query.kind] || [] } } : {}),
       ...(query.minSize !== undefined || query.maxSize !== undefined ? {
         sizeBytes: {
@@ -82,7 +84,7 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
         connectedAccount: { select: { id: true, email: true, provider: true } },
         folder: { select: { id: true, name: true } }
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: query.starred ? { starredAt: 'desc' } : { createdAt: 'desc' }
     })
     return res.json({ files: files.map((file) => ({ ...file, sizeBytes: file.sizeBytes.toString() })) })
   } catch (error) {
@@ -116,6 +118,18 @@ fileRouter.delete('/batch', async (req: AuthRequest, res, next) => {
       await createAuditLog(req.user!.id, 'TRASH_FILE', 'file', f.id, { name: f.name })
     }
     return res.json({ status: 'ok', deleted: result.count })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+fileRouter.patch('/:id/star', async (req: AuthRequest, res, next) => {
+  try {
+    const body = z.object({ starred: z.boolean() }).parse(req.body)
+    const file = await prisma.file.findFirstOrThrow({ where: { id: String(req.params.id), userId: req.user!.id, status: 'active' } })
+    // Keep updatedAt unchanged so starring does not look like an edit.
+    const updated = await prisma.file.update({ where: { id: file.id }, data: { starredAt: body.starred ? new Date() : null, updatedAt: file.updatedAt } })
+    return res.json({ id: updated.id, starredAt: updated.starredAt })
   } catch (error) {
     return next(error)
   }
