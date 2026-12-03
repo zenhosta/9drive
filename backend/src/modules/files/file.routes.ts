@@ -6,25 +6,16 @@ import { env } from '../../config/env.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { hashToken, randomToken } from '../../utils/crypto.js'
 import { getAuthedGoogleClient, moveGoogleFileToAppFolder, syncGoogleAppFolderFiles, syncGoogleQuota } from '../google/google.service.js'
-import { deleteS3Object, syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
-import { blobAsFile, streamProviderFile } from './stream-file.js'
+import { syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
+import { blobAsFile, deleteStoredCopy, streamProviderFile } from './stream-file.js'
 import { googleDownloadExportMimeTypes, normalizeHeaders, withExtension } from './stream-google-file.js'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
-import type { ConnectedAccount, File } from '@prisma/client'
+import type { ConnectedAccount } from '@prisma/client'
 import { Readable } from 'node:stream'
 import { ZipArchive } from 'archiver'
 import { createAuditLog } from '../../utils/audit.js'
 
 export const fileRouter = Router()
-
-async function deleteStoredCopy(copy: File & { connectedAccount: ConnectedAccount }) {
-  if (copy.provider === 's3') return deleteS3Object(copy)
-  const drive = google.drive({ version: 'v3', auth: await getAuthedGoogleClient(copy.connectedAccount) })
-  // Already gone counts as deleted.
-  await drive.files.delete({ fileId: copy.providerFileId }).catch((error: { status?: number; code?: unknown }) => {
-    if (error?.status !== 404 && error?.code !== 404) throw error
-  })
-}
 
 fileRouter.get('/preview/:token', async (req, res, next) => {
   try {
@@ -88,11 +79,12 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
       where,
       include: {
         connectedAccount: { select: { id: true, email: true, provider: true } },
-        folder: { select: { id: true, name: true } }
+        folder: { select: { id: true, name: true } },
+        _count: { select: { blobs: { where: { status: 'active' } } } }
       },
       orderBy: { createdAt: 'desc' }
     })
-    return res.json({ files: files.map((file) => ({ ...file, sizeBytes: file.sizeBytes.toString() })) })
+    return res.json({ files: files.map(({ _count, ...file }) => ({ ...file, sizeBytes: file.sizeBytes.toString(), copies: _count.blobs })) })
   } catch (error) {
     return next(error)
   }

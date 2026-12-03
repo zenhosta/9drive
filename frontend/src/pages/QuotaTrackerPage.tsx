@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils'
 type StorageSummary = { totalBytes: string; usedBytes: string; availableBytes: string }
 type ConnectedAccount = { id: string; email: string; displayName?: string | null; provider: string; status: string; storageAccount?: { totalBytes: string | null; usedBytes: string; availableBytes: string | null; lastSyncedAt: string | null } | null }
 type RoutingMode = 'most_available' | 'round_robin' | 'priority'
-type RoutingPolicy = { mode: RoutingMode; priorityAccountIds: string[]; roundRobinCursor: number }
+type RoutingPolicy = { mode: RoutingMode; priorityAccountIds: string[]; roundRobinCursor: number; copies: number }
 
 function providerLabel(provider: string) {
   if (provider === 's3') return 'S3 Storage'
@@ -46,7 +46,7 @@ function statusColor(percent: number) {
 export function QuotaTrackerPage() {
   const [summary, setSummary] = useState<StorageSummary | null>(null)
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
-  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>({ mode: 'most_available', priorityAccountIds: [], roundRobinCursor: 0 })
+  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>({ mode: 'most_available', priorityAccountIds: [], roundRobinCursor: 0, copies: 1 })
   const [message, setMessage] = useState('')
   const [autoRefresh, setAutoRefresh] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -122,7 +122,7 @@ export function QuotaTrackerPage() {
 
   async function saveRoutingPolicy(nextPolicy: RoutingPolicy) {
     setRoutingPolicy(nextPolicy)
-    const data = await apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy', { method: 'PATCH', body: JSON.stringify({ mode: nextPolicy.mode, priorityAccountIds: nextPolicy.priorityAccountIds }) })
+    const data = await apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy', { method: 'PATCH', body: JSON.stringify({ mode: nextPolicy.mode, priorityAccountIds: nextPolicy.priorityAccountIds, copies: nextPolicy.copies }) })
     setRoutingPolicy(data.policy)
     setMessage('Upload routing policy updated.')
   }
@@ -170,6 +170,16 @@ export function QuotaTrackerPage() {
             <p className="mt-1 text-sm text-slate-500">Choose how new uploads pick connected storage accounts.</p>
           </div>
           <label className="grid gap-2 text-sm font-semibold lg:w-64">Routing mode<select className="h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm" value={routingPolicy.mode} onChange={(event) => saveRoutingPolicy({ ...routingPolicy, mode: event.target.value as RoutingMode }).catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to update routing policy'))}><option value="most_available">Most available</option><option value="round_robin">Round robin</option><option value="priority">Priority order</option></select></label>
+        </div>
+        <div className="mt-4 flex flex-col gap-3 rounded-xl border border-slate-200 p-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="text-sm font-semibold">Copies of each file</p>
+            <p className="text-sm text-slate-500">Extra copies are made in the background on other accounts, so losing one account doesn't lose your files. Each copy uses storage.</p>
+          </div>
+          <label className="sr-only" htmlFor="routing-copies">Copies of each file</label>
+          <select id="routing-copies" className="h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm sm:w-40" value={routingPolicy.copies} onChange={(event) => saveRoutingPolicy({ ...routingPolicy, copies: Number(event.target.value) }).catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to update routing policy'))}>
+            {Array.from({ length: Math.min(10, Math.max(1, accounts.length, routingPolicy.copies)) }, (_, index) => index + 1).map((count) => <option key={count} value={count}>{count === 1 ? '1 (no extra copies)' : `${count} copies`}</option>)}
+          </select>
         </div>
         <div className="mt-4 grid gap-3">
           {orderedAccounts().map((account, index) => <div key={account.id} className="flex flex-col gap-3 rounded-xl bg-slate-50 p-3 sm:flex-row sm:items-center sm:justify-between">

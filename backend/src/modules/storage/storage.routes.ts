@@ -14,7 +14,7 @@ function bytesToString(value: bigint | number | string | null | undefined) {
 }
 
 const routingModes = ['most_available', 'round_robin', 'priority'] as const
-const routingPolicySchema = z.object({ mode: z.enum(routingModes), priorityAccountIds: z.array(z.string().min(1)).max(100).optional() })
+const routingPolicySchema = z.object({ mode: z.enum(routingModes), priorityAccountIds: z.array(z.string().min(1)).max(100).optional(), copies: z.number().int().min(1).max(10).optional() })
 
 function normalizePriorityAccountIds(value: unknown) {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
@@ -62,7 +62,7 @@ storageRouter.get('/summary', async (req: AuthRequest, res, next) => {
 storageRouter.get('/routing-policy', async (req: AuthRequest, res, next) => {
   try {
     const policy = await getOrCreateRoutingPolicy(req.user!.id)
-    return res.json({ policy: { id: policy.id, mode: policy.mode, priorityAccountIds: normalizePriorityAccountIds(policy.priorityAccountIds), roundRobinCursor: policy.roundRobinCursor } })
+    return res.json({ policy: { id: policy.id, mode: policy.mode, priorityAccountIds: normalizePriorityAccountIds(policy.priorityAccountIds), roundRobinCursor: policy.roundRobinCursor, copies: policy.copies } })
   } catch (error) {
     return next(error)
   }
@@ -77,10 +77,10 @@ storageRouter.patch('/routing-policy', async (req: AuthRequest, res, next) => {
     const priorityAccountIds = accountIds.filter((id) => validIds.has(id))
     const policy = await prisma.uploadRoutingPolicy.upsert({
       where: { userId: req.user!.id },
-      create: { userId: req.user!.id, mode: body.mode, priorityAccountIds, roundRobinCursor: 0 },
-      update: { mode: body.mode, priorityAccountIds, ...(body.mode !== 'round_robin' ? { roundRobinCursor: 0 } : {}) },
+      create: { userId: req.user!.id, mode: body.mode, priorityAccountIds, roundRobinCursor: 0, copies: body.copies },
+      update: { mode: body.mode, priorityAccountIds, copies: body.copies, ...(body.mode !== 'round_robin' ? { roundRobinCursor: 0 } : {}) },
     })
-    return res.json({ policy: { id: policy.id, mode: policy.mode, priorityAccountIds: normalizePriorityAccountIds(policy.priorityAccountIds), roundRobinCursor: policy.roundRobinCursor } })
+    return res.json({ policy: { id: policy.id, mode: policy.mode, priorityAccountIds: normalizePriorityAccountIds(policy.priorityAccountIds), roundRobinCursor: policy.roundRobinCursor, copies: policy.copies } })
   } catch (error) {
     return next(error)
   }
