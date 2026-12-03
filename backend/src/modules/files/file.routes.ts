@@ -7,16 +7,24 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.
 import { hashToken, randomToken } from '../../utils/crypto.js'
 import { getAuthedGoogleClient, moveGoogleFileToAppFolder, syncGoogleAppFolderFiles, syncGoogleQuota } from '../google/google.service.js'
 import { deleteS3Object, syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
-import { streamProviderFile } from './stream-file.js'
+import { blobAsFile, streamProviderFile } from './stream-file.js'
 import { googleDownloadExportMimeTypes, normalizeHeaders, withExtension } from './stream-google-file.js'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
+import type { ConnectedAccount, File } from '@prisma/client'
 import { Readable } from 'node:stream'
 import { ZipArchive } from 'archiver'
 import { createAuditLog } from '../../utils/audit.js'
 
-
-
 export const fileRouter = Router()
+
+async function deleteStoredCopy(copy: File & { connectedAccount: ConnectedAccount }) {
+  if (copy.provider === 's3') return deleteS3Object(copy)
+  const drive = google.drive({ version: 'v3', auth: await getAuthedGoogleClient(copy.connectedAccount) })
+  // Already gone counts as deleted.
+  await drive.files.delete({ fileId: copy.providerFileId }).catch((error: { status?: number; code?: unknown }) => {
+    if (error?.status !== 404 && error?.code !== 404) throw error
+  })
+}
 
 fileRouter.get('/preview/:token', async (req, res, next) => {
   try {
@@ -183,20 +191,23 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
       include: { connectedAccount: true }
     })
     const deletedIds: string[] = []
-    const syncedAccountIds = new Set<string>()
+    const syncedAccounts = new Map<string, ConnectedAccount>()
     const failed: Array<{ fileId: string; message: string }> = []
 
     for (const file of files) {
       try {
-        if (file.provider === 's3') {
-          await deleteS3Object(file)
-        } else {
-          const auth = await getAuthedGoogleClient(file.connectedAccount)
-          const drive = google.drive({ version: 'v3', auth })
-          await drive.files.delete({ fileId: file.providerFileId })
+        const blobs = await prisma.fileBlob.findMany({ where: { fileId: file.id }, include: { connectedAccount: true } })
+        if (blobs.length === 0) {
+          await deleteStoredCopy(file)
+          syncedAccounts.set(file.connectedAccountId, file.connectedAccount)
+        }
+        for (const blob of blobs) {
+          await deleteStoredCopy(blobAsFile(file, blob))
+          // Removed one at a time so a retry after a partial failure skips copies already gone.
+          await prisma.fileBlob.delete({ where: { id: blob.id } })
+          syncedAccounts.set(blob.connectedAccountId, blob.connectedAccount)
         }
         deletedIds.push(file.id)
-        syncedAccountIds.add(file.connectedAccountId)
         await createAuditLog(req.user!.id, 'PERMANENT_DELETE_FILE', 'file', file.id, { name: file.name })
       } catch (error) {
         failed.push({ fileId: file.id, message: error instanceof Error ? error.message : 'Delete failed' })
@@ -209,9 +220,8 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
       })
     }
 
-    for (const accountId of syncedAccountIds) {
-      const account = files.find((file) => file.connectedAccountId === accountId)?.connectedAccount
-      if (account?.provider === 's3') {
+    for (const [accountId, account] of syncedAccounts) {
+      if (account.provider === 's3') {
         await syncS3Quota(accountId).catch(() => undefined)
       } else {
         await syncGoogleQuota(accountId).catch(() => undefined)
