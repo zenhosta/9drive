@@ -1,4 +1,4 @@
-import { CalendarClock, Database, Folder, HardDrive, Mail, Tag, X } from 'lucide-react'
+import { CalendarClock, Copy, Database, Folder, HardDrive, Mail, Tag, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { formatBytes, formatDate } from '@/lib/api'
 import type { FileItem } from '@/data/drive-data'
@@ -34,6 +34,8 @@ export function FileDetailsDrawer({ open, file, onClose }: { open: boolean; file
             <DetailRow icon={CalendarClock} label="Uploaded At" value={file.createdAt ? formatDate(file.createdAt) : file.date} />
             <DetailRow icon={Mail} label="Google Account" value={file.accountEmail ?? file.access} />
             <DetailRow icon={HardDrive} label="Provider" value={file.accountProvider ?? 'google_drive'} />
+            {file.copies !== undefined ? <DetailRow icon={Copy} label="Stored Copies" value={file.copies === 1 ? '1 copy' : `${file.copies} copies on different accounts`} /> : null}
+            {file.parts && file.parts > 1 ? <DetailRow icon={HardDrive} label="Split" value={`Stored as ${file.parts} parts across Drives`} /> : null}
             <DetailRow icon={Folder} label="Virtual Folder" value={file.folderName ?? 'No folder'} />
             <DetailRow icon={Tag} label="MIME Type" value={file.mimeType ?? 'Unknown'} />
           </div>

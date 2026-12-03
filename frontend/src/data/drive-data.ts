@@ -28,6 +28,8 @@ export type FileItem = {
   openedDate?: string
   folderId?: string | null
   folderName?: string | null
+  copies?: number
+  parts?: number
 }
 
 export const folders: FolderItem[] = [

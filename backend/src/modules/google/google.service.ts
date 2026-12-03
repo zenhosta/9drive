@@ -120,10 +120,13 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
   const drive = google.drive({ version: 'v3', auth })
   const appFolderId = await ensureGoogleAppFolder(account)
 
-  const userFolders = await prisma.folder.findMany({
-    where: { userId, connectedAccountId: account.id, deletedAt: null },
-    select: { id: true, providerFolderId: true }
+  const liveFolders = await prisma.folder.findMany({
+    where: { userId, deletedAt: null },
+    select: { id: true, connectedAccountId: true, providerFolderId: true }
   })
+  const userFolders = liveFolders.filter((f) => f.connectedAccountId === account.id)
+  // Folders with no Drive folder on this account keep their files in the app folder here.
+  const virtualFolderIds = new Set(liveFolders.filter((f) => f.connectedAccountId !== account.id || !f.providerFolderId).map((f) => f.id))
   const parentIds = [
     appFolderId,
     ...userFolders.map((f) => f.providerFolderId).filter((id): id is string => !!id)
@@ -151,9 +154,13 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
     pageToken = response.data.nextPageToken ?? undefined
   } while (pageToken)
 
-  const existingFiles = await prisma.file.findMany({ where: { userId, connectedAccountId: account.id, provider: 'google_drive' } })
+  // Split files are left out: their parts are tracked as blobs below, and no single Drive object is the file.
+  const existingFiles = await prisma.file.findMany({ where: { userId, connectedAccountId: account.id, provider: 'google_drive', blobs: { none: { partIndex: { gt: 0 } } } } })
   const existingByProviderId = new Map(existingFiles.map((file) => [file.providerFileId, file]))
   const driveFileIds = new Set(driveFiles.map((file) => file.id))
+  // Copies and parts of files whose primary is elsewhere: stored here, but not files of their own.
+  const blobs = await prisma.fileBlob.findMany({ where: { connectedAccountId: account.id, file: { userId } }, select: { providerFileId: true } })
+  const copyIds = new Set(blobs.map((blob) => blob.providerFileId).filter((id) => !existingByProviderId.has(id)))
   let created = 0
   let updated = 0
   let deleted = 0
@@ -161,11 +168,17 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
   const folderIdMap = new Map(userFolders.map((f) => [f.providerFolderId, f.id]))
 
   for (const driveFile of driveFiles) {
-    const dbFolderId = driveFile.parentId === appFolderId ? null : (folderIdMap.get(driveFile.parentId) ?? null)
+    if (copyIds.has(driveFile.id)) continue
     const existing = existingByProviderId.get(driveFile.id)
+    const dbFolderId = driveFile.parentId === appFolderId
+      ? (existing?.folderId && virtualFolderIds.has(existing.folderId) ? existing.folderId : null)
+      : (folderIdMap.get(driveFile.parentId) ?? null)
     if (!existing) {
       await prisma.file.create({
-        data: { userId, connectedAccountId: account.id, provider: 'google_drive', providerFileId: driveFile.id, name: driveFile.name, mimeType: driveFile.mimeType, sizeBytes: driveFile.sizeBytes, status: 'active', folderId: dbFolderId },
+        data: {
+          userId, connectedAccountId: account.id, provider: 'google_drive', providerFileId: driveFile.id, name: driveFile.name, mimeType: driveFile.mimeType, sizeBytes: driveFile.sizeBytes, status: 'active', folderId: dbFolderId,
+          blobs: { create: { sizeBytes: driveFile.sizeBytes, connectedAccountId: account.id, provider: 'google_drive', providerFileId: driveFile.id } },
+        },
       })
       created += 1
       continue
@@ -181,7 +194,22 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
     }
   }
 
-  const missingActiveIds = existingFiles.filter((file) => file.status === 'active' && !driveFileIds.has(file.providerFileId)).map((file) => file.id)
+  const presentIds = [...driveFileIds]
+  // Only this user's files: the listing above covers only their folders.
+  await prisma.fileBlob.updateMany({ where: { connectedAccountId: account.id, file: { userId }, status: 'active', providerFileId: { notIn: presentIds } }, data: { status: 'missing' } })
+  await prisma.fileBlob.updateMany({ where: { connectedAccountId: account.id, file: { userId }, status: 'missing', providerFileId: { in: presentIds } }, data: { status: 'active' } })
+
+  const missingActiveIds: string[] = []
+  for (const file of existingFiles.filter((file) => file.status === 'active' && !driveFileIds.has(file.providerFileId))) {
+    // Another whole copy on a connected account takes over as primary; the file is only lost when none is left.
+    const copy = await prisma.fileBlob.findFirst({ where: { fileId: file.id, status: 'active', partIndex: 0, sizeBytes: file.sizeBytes, connectedAccount: { status: 'connected' } } })
+    if (!copy) {
+      missingActiveIds.push(file.id)
+      continue
+    }
+    await prisma.file.update({ where: { id: file.id }, data: { connectedAccountId: copy.connectedAccountId, provider: copy.provider, providerFileId: copy.providerFileId } })
+    updated += 1
+  }
   if (missingActiveIds.length > 0) {
     const result = await prisma.file.updateMany({ where: { id: { in: missingActiveIds }, userId }, data: { status: 'deleted', deletedAt: new Date() } })
     deleted = result.count

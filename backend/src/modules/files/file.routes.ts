@@ -6,15 +6,14 @@ import { env } from '../../config/env.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { hashToken, randomToken } from '../../utils/crypto.js'
 import { getAuthedGoogleClient, moveGoogleFileToAppFolder, syncGoogleAppFolderFiles, syncGoogleQuota } from '../google/google.service.js'
-import { deleteS3Object, syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
-import { streamProviderFile } from './stream-file.js'
+import { syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
+import { blobAsFile, deleteStoredCopy, isSplitFile, readSplitFile, streamProviderFile } from './stream-file.js'
 import { googleDownloadExportMimeTypes, normalizeHeaders, withExtension } from './stream-google-file.js'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
+import type { ConnectedAccount } from '@prisma/client'
 import { Readable } from 'node:stream'
 import { ZipArchive } from 'archiver'
 import { createAuditLog } from '../../utils/audit.js'
-
-
 
 export const fileRouter = Router()
 
@@ -80,11 +79,17 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
       where,
       include: {
         connectedAccount: { select: { id: true, email: true, provider: true } },
-        folder: { select: { id: true, name: true } }
+        folder: { select: { id: true, name: true } },
+        blobs: { where: { status: 'active' }, select: { partIndex: true } }
       },
       orderBy: { createdAt: 'desc' }
     })
-    return res.json({ files: files.map((file) => ({ ...file, sizeBytes: file.sizeBytes.toString() })) })
+    return res.json({ files: files.map(({ blobs, ...file }) => {
+      const copiesByPart = new Map<number, number>()
+      for (const blob of blobs) copiesByPart.set(blob.partIndex, (copiesByPart.get(blob.partIndex) ?? 0) + 1)
+      // A file is only as safe as its least-copied part.
+      return { ...file, sizeBytes: file.sizeBytes.toString(), copies: copiesByPart.size ? Math.min(...copiesByPart.values()) : 0, parts: copiesByPart.size }
+    }) })
   } catch (error) {
     return next(error)
   }
@@ -183,20 +188,23 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
       include: { connectedAccount: true }
     })
     const deletedIds: string[] = []
-    const syncedAccountIds = new Set<string>()
+    const syncedAccounts = new Map<string, ConnectedAccount>()
     const failed: Array<{ fileId: string; message: string }> = []
 
     for (const file of files) {
       try {
-        if (file.provider === 's3') {
-          await deleteS3Object(file)
-        } else {
-          const auth = await getAuthedGoogleClient(file.connectedAccount)
-          const drive = google.drive({ version: 'v3', auth })
-          await drive.files.delete({ fileId: file.providerFileId })
+        const blobs = await prisma.fileBlob.findMany({ where: { fileId: file.id }, include: { connectedAccount: true } })
+        if (blobs.length === 0) {
+          await deleteStoredCopy(file)
+          syncedAccounts.set(file.connectedAccountId, file.connectedAccount)
+        }
+        for (const blob of blobs) {
+          await deleteStoredCopy(blobAsFile(file, blob))
+          // Removed one at a time so a retry after a partial failure skips copies already gone.
+          await prisma.fileBlob.delete({ where: { id: blob.id } })
+          syncedAccounts.set(blob.connectedAccountId, blob.connectedAccount)
         }
         deletedIds.push(file.id)
-        syncedAccountIds.add(file.connectedAccountId)
         await createAuditLog(req.user!.id, 'PERMANENT_DELETE_FILE', 'file', file.id, { name: file.name })
       } catch (error) {
         failed.push({ fileId: file.id, message: error instanceof Error ? error.message : 'Delete failed' })
@@ -209,9 +217,8 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
       })
     }
 
-    for (const accountId of syncedAccountIds) {
-      const account = files.find((file) => file.connectedAccountId === accountId)?.connectedAccount
-      if (account?.provider === 's3') {
+    for (const [accountId, account] of syncedAccounts) {
+      if (account.provider === 's3') {
         await syncS3Quota(accountId).catch(() => undefined)
       } else {
         await syncGoogleQuota(accountId).catch(() => undefined)
@@ -286,7 +293,8 @@ fileRouter.patch('/:id', async (req: AuthRequest, res, next) => {
     const body = z.object({ name: z.string().min(1).max(255).optional(), folderId: z.string().nullable().optional() }).parse(req.body)
     const fileId = String(req.params.id)
     const file = await prisma.file.findFirstOrThrow({ where: { id: fileId, userId: req.user!.id }, include: { connectedAccount: true } })
-    const drive = file.provider === 's3' ? null : google.drive({ version: 'v3', auth: await getAuthedGoogleClient(file.connectedAccount) })
+    // A split file has no single Drive object to rename; its name lives in 9Drive only.
+    const drive = file.provider === 's3' || await isSplitFile(file.id) ? null : google.drive({ version: 'v3', auth: await getAuthedGoogleClient(file.connectedAccount) })
     if (body.folderId) await prisma.folder.findFirstOrThrow({ where: { id: body.folderId, userId: req.user!.id, deletedAt: null } })
     if (body.name && drive) await drive.files.update({ fileId: file.providerFileId, requestBody: { name: body.name } })
     const updated = await prisma.file.update({ where: { id: file.id }, data: { ...(body.name ? { name: body.name } : {}), ...(body.folderId !== undefined ? { folderId: body.folderId } : {}) }, include: { connectedAccount: { select: { id: true, email: true, provider: true } }, folder: { select: { id: true, name: true } } } })
@@ -323,6 +331,9 @@ fileRouter.post('/:id/public-permission', requireAuth, async (req: AuthRequest, 
     const file = await prisma.file.findFirstOrThrow({ where: { id: fileId, userId: req.user!.id }, include: { connectedAccount: true } })
     if (file.provider !== 'google_drive') {
       return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', message: 'Only Google Drive files can be made public.' })
+    }
+    if (await isSplitFile(file.id)) {
+      return res.status(400).json({ code: 'SPLIT_FILE', message: 'This file is split across Drives, so Google Drive cannot share it. Use a 9Drive share link instead.' })
     }
     const auth = await getAuthedGoogleClient(file.connectedAccount)
     const drive = google.drive({ version: 'v3', auth })
@@ -368,7 +379,7 @@ fileRouter.get('/:id/view-url', async (req: AuthRequest, res, next) => {
   try {
     const fileId = String(req.params.id)
     const file = await prisma.file.findFirstOrThrow({ where: { id: fileId, userId: req.user!.id }, include: { connectedAccount: true } })
-    if (file.provider === 's3') return res.json({ url: null })
+    if (file.provider === 's3' || await isSplitFile(file.id)) return res.json({ url: null })
     const auth = await getAuthedGoogleClient(file.connectedAccount)
     const drive = google.drive({ version: 'v3', auth })
     const metadata = await drive.files.get({ fileId: file.providerFileId, fields: 'webViewLink,webContentLink' })
@@ -422,7 +433,9 @@ fileRouter.post('/batch-download', async (req: AuthRequest, res, next) => {
       try {
         let stream: Readable
         let fileName = file.name
-        if (file.provider === 's3') {
+        if (await isSplitFile(file.id)) {
+          stream = await readSplitFile(file)
+        } else if (file.provider === 's3') {
           const config = await getS3ConfigForAccount(file.connectedAccountId)
           const client = createS3Client(config)
           const response = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: file.providerFileId }))

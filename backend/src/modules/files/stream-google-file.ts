@@ -2,6 +2,7 @@ import type { Response } from 'express'
 import type { ConnectedAccount, File } from '@prisma/client'
 import { contentDisposition } from '../../utils/content-disposition.js'
 import { getAuthedGoogleClient } from '../google/google.service.js'
+import { HttpError } from '../../utils/http-error.js'
 
 type FileWithAccount = File & { connectedAccount: ConnectedAccount }
 type StreamOptions = { disposition?: 'inline' | 'attachment' }
@@ -46,7 +47,8 @@ export async function streamGoogleFile(file: FileWithAccount, range: string | un
 
   if (!response.ok) {
     const message = await response.text().catch(() => response.statusText)
-    return res.status(response.status).json({ code: 'GOOGLE_FILE_STREAM_FAILED', message: message || response.statusText })
+    // Thrown, not sent, so streamProviderFile can try another copy first.
+    throw new HttpError(response.status, 'GOOGLE_FILE_STREAM_FAILED', message || response.statusText)
   }
 
   res.status(response.status)
