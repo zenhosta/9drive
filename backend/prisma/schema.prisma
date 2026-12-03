@@ -61,6 +61,7 @@ model UploadRoutingPolicy {
   mode               String   @default("most_available") @db.VarChar(32)
   priorityAccountIds Json     @map("priority_account_ids")
   roundRobinCursor   Int      @default(0) @map("round_robin_cursor")
+  copies             Int      @default(1)
   createdAt          DateTime @default(now()) @map("created_at")
   updatedAt          DateTime @updatedAt @map("updated_at")
   user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -155,6 +156,7 @@ model ConnectedAccount {
   providerConfig        ProviderConfig? @relation(fields: [providerConfigId], references: [id], onDelete: Cascade)
   storageAccount        StorageAccount?
   files                 File[]
+  fileBlobs             FileBlob[]
   folders               Folder[]
   uploadSessions        UploadSession[]
   s3StorageConfig       S3StorageConfig?
@@ -224,6 +226,7 @@ model File {
   folder             Folder?          @relation(fields: [folderId], references: [id], onDelete: SetNull)
   shares             FileShare[]
   previewTokens      FilePreviewToken[]
+  blobs              FileBlob[]
 
   @@index([userId])
   @@index([userId, status, createdAt])
@@ -232,6 +235,29 @@ model File {
   @@index([folderId])
   @@index([providerFileId])
   @@map("files")
+}
+
+// Where a file's bytes are stored. Several rows with the same partIndex are copies of that part
+// on different accounts. File.connectedAccountId/providerFileId point at the primary copy.
+model FileBlob {
+  id                 String           @id @default(uuid()) @db.Char(36)
+  fileId             String           @map("file_id") @db.Char(36)
+  partIndex          Int              @default(0) @map("part_index")
+  byteOffset         BigInt           @default(0) @map("byte_offset")
+  sizeBytes          BigInt           @map("size_bytes")
+  connectedAccountId String           @map("connected_account_id") @db.Char(36)
+  provider           String           @db.VarChar(32)
+  providerFileId     String           @map("provider_file_id") @db.VarChar(191)
+  md5                String?          @db.VarChar(64)
+  status             String           @default("active") @db.VarChar(32)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+  file               File             @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  connectedAccount   ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([fileId, partIndex, connectedAccountId])
+  @@index([connectedAccountId, providerFileId])
+  @@map("file_blobs")
 }
 
 model FileShare {

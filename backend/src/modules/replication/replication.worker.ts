@@ -1,0 +1,153 @@
+import type { ConnectedAccount, File, FileBlob } from '@prisma/client'
+import { createHash, randomUUID } from 'node:crypto'
+import { pipeline, Transform, type Readable } from 'node:stream'
+import { google } from 'googleapis'
+import { prisma } from '../../config/prisma.js'
+import { blobAsFile, deleteStoredCopy, readStoredCopy } from '../files/stream-file.js'
+import { ensureGoogleAppFolder, getAuthedGoogleClient } from '../google/google.service.js'
+import { buildS3ObjectKey, getS3ConfigForAccount, uploadS3Object } from '../s3/s3.service.js'
+import { selectAccount } from '../uploads/upload.routes.js'
+
+// Keeps each file's number of copies at its owner's `copies` setting. Assumes one backend process.
+
+const TICK_MS = 60_000
+const RETRY_AFTER_MS = 30 * 60_000
+const retryAt = new Map<string, number>()
+let running = false
+
+type BlobWithAccount = FileBlob & { connectedAccount: ConnectedAccount }
+
+function log(message: string, metadata?: Record<string, unknown>) {
+  console.info('[replication]', message, metadata ?? '')
+}
+
+export function startReplicationWorker() {
+  removeInterruptedCopies()
+    .catch((error) => log('cleanup failed', { message: error instanceof Error ? error.message : 'Unknown error' }))
+    .finally(() => {
+      setInterval(() => void tick(), TICK_MS)
+      void tick()
+    })
+}
+
+// A copy still 'pending' at startup was cut off by a restart: remove what was written.
+async function removeInterruptedCopies() {
+  const pending = await prisma.fileBlob.findMany({ where: { status: 'pending' }, include: { connectedAccount: true, file: true } })
+  for (const blob of pending) {
+    await deleteStoredCopy(blobAsFile(blob.file, blob)).catch(() => undefined)
+    await prisma.fileBlob.delete({ where: { id: blob.id } })
+  }
+  if (pending.length > 0) log('removed interrupted copies', { count: pending.length })
+}
+
+async function tick() {
+  if (running) return
+  running = true
+  try {
+    const policies = await prisma.uploadRoutingPolicy.findMany({ where: { copies: { gt: 1 } }, select: { userId: true, copies: true } })
+    for (const policy of policies) {
+      const { userId } = policy
+      const copies = Math.min(policy.copies, await prisma.connectedAccount.count({ where: { userId, status: 'connected' } }))
+      if (copies <= 1) continue
+      // Google Docs-type files have no stored bytes to copy.
+      const files = await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT f.id FROM files f
+        WHERE f.user_id = ${userId} AND f.status = 'active' AND f.mime_type NOT LIKE 'application/vnd.google-apps.%'
+          AND (SELECT COUNT(*) FROM file_blobs b JOIN connected_accounts a ON a.id = b.connected_account_id
+               WHERE b.file_id = f.id AND b.status = 'active' AND a.status = 'connected') < ${copies}
+        ORDER BY f.created_at`
+      for (const { id } of files) {
+        if ((retryAt.get(id) ?? 0) > Date.now()) continue
+        try {
+          await replicateFile(id)
+          retryAt.delete(id)
+        } catch (error) {
+          retryAt.set(id, Date.now() + RETRY_AFTER_MS)
+          log('copy failed, will retry later', { fileId: id, message: error instanceof Error ? error.message : 'Unknown error' })
+        }
+      }
+    }
+  } catch (error) {
+    log('tick failed', { message: error instanceof Error ? error.message : 'Unknown error' })
+  } finally {
+    running = false
+  }
+}
+
+async function replicateFile(fileId: string) {
+  // Read fresh: the file or its owner's setting may have changed since the tick listed it.
+  const file = await prisma.file.findUnique({ where: { id: fileId }, include: { blobs: { include: { connectedAccount: true } }, user: { select: { uploadRoutingPolicy: { select: { copies: true } } } } } })
+  if (!file || file.status !== 'active') return
+  // More copies than connected accounts can't be made, so don't keep failing on them.
+  const copies = Math.min(file.user.uploadRoutingPolicy?.copies ?? 1, await prisma.connectedAccount.count({ where: { userId: file.userId, status: 'connected' } }))
+  const healthy = file.blobs
+    .filter((blob) => blob.status === 'active' && blob.connectedAccount.status === 'connected')
+    .sort((a, b) => Number(b.providerFileId === file.providerFileId) - Number(a.providerFileId === file.providerFileId))
+  const source = healthy[0]
+  if (!source) throw new Error('No readable copy on a connected account.')
+
+  // A 'missing' copy's account may take a new copy; the row is reused. The old object is never deleted:
+  // 'missing' is only what the last Drive sync saw, and if that was wrong the object is real data.
+  const usedAccountIds = file.blobs.filter((blob) => blob.status !== 'missing').map((blob) => blob.connectedAccountId)
+  for (let made = healthy.length; made < copies; made += 1) {
+    const target = await selectAccount(file.userId, file.sizeBytes, undefined, undefined, usedAccountIds)
+    if (!target) throw new Error('No other connected account has room for another copy.')
+    usedAccountIds.push(target.id)
+    await copyTo(file, source, target)
+  }
+}
+
+async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAccount) {
+  let providerFileId: string
+  let upload: (body: Readable) => Promise<string | null>
+  if (target.provider === 's3') {
+    const config = await getS3ConfigForAccount(target.id, file.userId)
+    // Own key per copy, so two S3 accounts on the same bucket never share an object.
+    providerFileId = buildS3ObjectKey(config, file.userId, randomUUID(), file.name)
+    upload = async (body) => {
+      await uploadS3Object(config, providerFileId, body, file.mimeType)
+      return null
+    }
+  } else {
+    // Created empty first so the Drive ID is recorded before any bytes move: sync then never mistakes it for a new file.
+    const drive = google.drive({ version: 'v3', auth: await getAuthedGoogleClient(target) })
+    const created = await drive.files.create({ requestBody: { name: file.name, parents: [await ensureGoogleAppFolder(target)] }, fields: 'id' })
+    if (!created.data.id) throw new Error('Google Drive did not return a file ID.')
+    providerFileId = created.data.id
+    upload = async (body) => (await drive.files.update({ fileId: providerFileId, media: { mimeType: file.mimeType, body }, fields: 'md5Checksum' })).data.md5Checksum ?? null
+  }
+
+  const key = { fileId_partIndex_connectedAccountId: { fileId: file.id, partIndex: 0, connectedAccountId: target.id } }
+  const stored = { ...file, provider: target.provider, providerFileId, connectedAccountId: target.id, connectedAccount: target }
+  try {
+    await prisma.fileBlob.upsert({
+      where: key,
+      create: { fileId: file.id, sizeBytes: file.sizeBytes, connectedAccountId: target.id, provider: target.provider, providerFileId, status: 'pending' },
+      update: { provider: target.provider, providerFileId, sizeBytes: file.sizeBytes, md5: null, status: 'pending' },
+    })
+
+    const hash = createHash('md5')
+    let bytes = 0n
+    const counted = pipeline(await readStoredCopy(blobAsFile(file, source)), new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk)
+        bytes += BigInt(chunk.length)
+        callback(null, chunk)
+      },
+    }), () => undefined)
+    const remoteMd5 = await upload(counted)
+    const md5 = hash.digest('hex')
+    if (bytes !== file.sizeBytes || (remoteMd5 !== null && remoteMd5 !== md5)) throw new Error('Copy does not match the original.')
+
+    // Throws if the file was deleted meanwhile, which removes the copy below.
+    await prisma.fileBlob.update({ where: key, data: { status: 'active', md5 } })
+  } catch (error) {
+    await deleteStoredCopy(stored).catch(() => undefined)
+    await prisma.fileBlob.delete({ where: key }).catch(() => undefined)
+    throw error
+  }
+
+  // Count the copy now; selectAccount's next quota sync replaces this estimate with the provider's figures.
+  await prisma.storageAccount.updateMany({ where: { connectedAccountId: target.id }, data: { usedBytes: { increment: file.sizeBytes }, availableBytes: { decrement: file.sizeBytes } } })
+  log('copy made', { fileId: file.id, accountId: target.id })
+}

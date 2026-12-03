@@ -51,7 +51,7 @@ function byPriority<T extends { account: { id: string; createdAt: Date } }>(item
   })
 }
 
-async function selectAccount(userId: string, sizeBytes: bigint, reservedBytesByAccount = new Map<string, bigint>(), targetAccountId?: string | null) {
+export async function selectAccount(userId: string, sizeBytes: bigint, reservedBytesByAccount = new Map<string, bigint>(), targetAccountId?: string | null, excludeAccountIds: string[] = []) {
   const accounts = await prisma.connectedAccount.findMany({
     where: { userId, provider: { in: ['google_drive', 's3'] }, status: 'connected', ...(targetAccountId ? { id: targetAccountId } : {}) },
     include: { storageAccount: true },
@@ -80,6 +80,7 @@ async function selectAccount(userId: string, sizeBytes: bigint, reservedBytesByA
   })
 
   const eligible = fresh
+    .filter((account) => !excludeAccountIds.includes(account.id))
     .map((account) => ({ account, availableBytes: account.storageAccount?.availableBytes === null || account.storageAccount?.availableBytes === undefined ? null : account.storageAccount.availableBytes - (reservedBytesByAccount.get(account.id) ?? 0n) }))
     .filter(({ availableBytes }) => availableBytes === null || availableBytes >= sizeBytes)
 
@@ -203,7 +204,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
           s3FileId = provisionalFile.id
           providerFileId = buildS3ObjectKey(config, req.user!.id, provisionalFile.id, fileName)
           await uploadS3Object(config, providerFileId, Readable.from(fileBuffer), meta.mimeType)
-          await prisma.file.update({ where: { id: provisionalFile.id }, data: { providerFileId, status: 'active' } })
+          await prisma.file.update({ where: { id: provisionalFile.id }, data: { providerFileId, status: 'active', blobs: { create: { sizeBytes: meta.sizeBytes, connectedAccountId: account.id, provider: 's3', providerFileId } } } })
           completed.push({ ...provisionalFile, providerFileId, status: 'active', sizeBytes: provisionalFile.sizeBytes.toString() })
           logUpload('s3 upload completed', { sessionId: session.id, accountId: account.id, fileName })
         } else {
@@ -235,7 +236,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
           return
         }
 
-        const file = account.provider === 's3' ? null : await prisma.file.create({ data: { userId: req.user!.id, connectedAccountId: account.id, folderId, provider: 'google_drive', providerFileId, name: uploadedName, mimeType: uploadedMimeType, sizeBytes: meta.sizeBytes } })
+        const file = account.provider === 's3' ? null : await prisma.file.create({ data: { userId: req.user!.id, connectedAccountId: account.id, folderId, provider: 'google_drive', providerFileId, name: uploadedName, mimeType: uploadedMimeType, sizeBytes: meta.sizeBytes, blobs: { create: { sizeBytes: meta.sizeBytes, connectedAccountId: account.id, provider: 'google_drive', providerFileId } } } })
         if (file) {
           logUpload('database file created', { sessionId: session.id, fileId: file.id, accountId: account.id })
           completed.push({ ...file, sizeBytes: file.sizeBytes.toString() })
@@ -512,7 +513,8 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
             providerFileId: fileMeta.id,
             name: fileMeta.name || session.fileName,
             mimeType: fileMeta.mimeType || session.mimeType,
-            sizeBytes: totalBytes
+            sizeBytes: totalBytes,
+            blobs: { create: { sizeBytes: totalBytes, connectedAccountId: account.id, provider: 'google_drive', providerFileId: fileMeta.id } }
           }
         })
       }
