@@ -10,6 +10,7 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.
 import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
 import { buildS3ObjectKey, getS3ConfigForAccount, syncS3Quota, uploadS3Object } from '../s3/s3.service.js'
 import { createAuditLog } from '../../utils/audit.js'
+import { partForChunk, planParts, type PlannedPart } from './split-plan.js'
 
 export const uploadRouter = Router()
 
@@ -301,7 +302,107 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
 
 uploadRouter.post('/', requireAuth, handleUpload)
 
+
 // Resumable upload endpoints
+
+type ConnectedAccountRecord = Awaited<ReturnType<typeof prisma.connectedAccount.findFirstOrThrow>>
+type SplitPart = { accountId: string; byteOffset: string; sizeBytes: string; sessionUri: string; providerFileId: string | null }
+// Kept on the upload session while a split upload is in progress. Byte counts are strings for JSON.
+type SplitUpload = { fileId: string; parts: SplitPart[] }
+
+async function googleBearer(account: ConnectedAccountRecord) {
+  const token = await (await getAuthedGoogleClient(account)).getAccessToken()
+  return `Bearer ${token.token}`
+}
+
+async function openDriveSession(account: ConnectedAccountRecord, name: string, mimeType: string, sizeBytes: bigint, parentId: string) {
+  const headers = new Headers()
+  headers.set('Authorization', await googleBearer(account))
+  headers.set('Content-Type', 'application/json')
+  headers.set('X-Upload-Content-Type', mimeType)
+  headers.set('X-Upload-Content-Length', sizeBytes.toString())
+
+  const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name, parents: [parentId] })
+  })
+  if (!initRes.ok) {
+    const errText = await initRes.text()
+    throw new Error(`Google API Init Error: ${errText}`)
+  }
+  const sessionUri = initRes.headers.get('location')
+  if (!sessionUri) throw new Error('Google API did not return Location header.')
+  return sessionUri
+}
+
+// How far a Drive resumable session has got; fileId is set once Drive has created the file.
+async function driveSessionState(account: ConnectedAccountRecord, sessionUri: string, sizeBytes: bigint): Promise<{ offset: bigint; fileId?: string }> {
+  const headers = new Headers()
+  headers.set('Authorization', await googleBearer(account))
+  headers.set('Content-Range', `bytes */${sizeBytes}`)
+  const queryRes = await fetch(sessionUri, { method: 'PUT', headers })
+  if (queryRes.ok) {
+    const meta = await queryRes.json().catch(() => ({})) as { id?: string }
+    return { offset: sizeBytes, fileId: meta.id }
+  }
+  // e.g. bytes=0-1048575
+  const range = queryRes.status === 308 ? queryRes.headers.get('range') : null
+  return { offset: range ? BigInt(range.split('-')[1]) + 1n : 0n }
+}
+
+async function putDriveChunk(account: ConnectedAccountRecord, sessionUri: string, contentRange: string, length: bigint, body: AuthRequest) {
+  const headers = new Headers()
+  headers.set('Authorization', await googleBearer(account))
+  headers.set('Content-Range', contentRange)
+  headers.set('Content-Length', length.toString())
+  // Stream chunk body from client to Google Drive resumable URI
+  return fetch(sessionUri, { method: 'PUT', headers, body: body as any, duplex: 'half' } as any)
+}
+
+async function startSplitUpload(userId: string, body: { fileName: string; mimeType: string }, folderId: string | null, sizeBytes: bigint, plan: PlannedPart[]) {
+  const accounts = await prisma.connectedAccount.findMany({ where: { id: { in: plan.map((part) => part.accountId) }, userId } })
+  // The file row exists from the start so finished parts can be recorded against it; it stays hidden until every part is in.
+  const file = await prisma.file.create({ data: { userId, connectedAccountId: plan[0].accountId, folderId, provider: 'google_drive', providerFileId: 'pending', name: body.fileName, mimeType: body.mimeType, sizeBytes, status: 'uploading' } })
+  try {
+    const parts: SplitPart[] = []
+    for (const [index, part] of plan.entries()) {
+      const account = accounts.find((item) => item.id === part.accountId)!
+      const whole = plan.length === 1
+      const name = whole ? body.fileName : `${body.fileName}.9dpart-${index + 1}-of-${plan.length}`
+      const sessionUri = await openDriveSession(account, name, whole ? body.mimeType : 'application/octet-stream', part.sizeBytes, await ensureGoogleAppFolder(account))
+      parts.push({ accountId: part.accountId, byteOffset: part.byteOffset.toString(), sizeBytes: part.sizeBytes.toString(), sessionUri, providerFileId: null })
+    }
+    const splitUpload: SplitUpload = { fileId: file.id, parts }
+    return await prisma.uploadSession.create({ data: { userId, targetConnectedAccountId: plan[0].accountId, folderId, fileName: body.fileName, mimeType: body.mimeType, sizeBytes, status: 'uploading', splitUpload } })
+  } catch (error) {
+    await prisma.file.delete({ where: { id: file.id } }).catch(() => undefined)
+    throw error
+  }
+}
+
+// Records a finished part. Returns the file once every part is in.
+async function recordSplitPart(sessionId: string, userId: string, split: SplitUpload, index: number, providerFileId: string) {
+  const part = split.parts[index]
+  part.providerFileId = providerFileId
+  // 'uploading' blobs are invisible to downloads, copies and sync's missing-file checks until the file is complete.
+  await prisma.fileBlob.upsert({
+    where: { fileId_partIndex_connectedAccountId: { fileId: split.fileId, partIndex: index, connectedAccountId: part.accountId } },
+    create: { fileId: split.fileId, partIndex: index, byteOffset: BigInt(part.byteOffset), sizeBytes: BigInt(part.sizeBytes), connectedAccountId: part.accountId, provider: 'google_drive', providerFileId, status: 'uploading' },
+    update: { providerFileId },
+  })
+  await prisma.uploadSession.update({ where: { id: sessionId }, data: { splitUpload: split } })
+  if (split.parts.some((item) => !item.providerFileId)) return null
+
+  const [file] = await prisma.$transaction([
+    prisma.file.update({ where: { id: split.fileId }, data: { providerFileId: split.parts[0].providerFileId!, status: 'active' } }),
+    prisma.fileBlob.updateMany({ where: { fileId: split.fileId, status: 'uploading' }, data: { status: 'active' } }),
+    prisma.uploadSession.update({ where: { id: sessionId }, data: { status: 'completed', completedAt: new Date() } }),
+  ])
+  await createAuditLog(userId, 'UPLOAD_FILE', 'file', file.id, { name: file.name, size: file.sizeBytes.toString(), parts: split.parts.length })
+  for (const accountId of new Set(split.parts.map((item) => item.accountId))) syncQuotaInBackground(accountId, sessionId)
+  return file
+}
 
 // 1. Initialize resumable session
 uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, next) => {
@@ -328,7 +429,20 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
     }
 
     const account = await selectAccount(req.user!.id, sizeBytes, undefined, targetAccountId)
-    if (!account) return res.status(400).json({ code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: 'No connected storage account has enough space.' })
+    if (!account) {
+      // An account the user picked is respected. A folder's account is not: a split file's parts can't share one Drive folder anyway.
+      const policy = body.targetAccountId ? null : await prisma.uploadRoutingPolicy.findUnique({ where: { userId: req.user!.id } })
+      if (!policy?.allowSplit) {
+        return res.status(400).json({ code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: body.targetAccountId ? 'No connected storage account has enough space.' : 'No connected storage account has enough space. Turn on "Split large files" in Quota Tracker to spread a file across your Google Drives.' })
+      }
+      // selectAccount has just refreshed stale quotas. Only Google Drive takes resumable uploads.
+      const drives = await prisma.connectedAccount.findMany({ where: { userId: req.user!.id, provider: 'google_drive', status: 'connected' }, include: { storageAccount: true } })
+      const plan = planParts(drives.map((drive) => ({ accountId: drive.id, availableBytes: drive.storageAccount?.availableBytes ?? null })), sizeBytes)
+      if (!plan) return res.status(400).json({ code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: 'Your connected Google Drives do not have enough free space between them for this file.' })
+      const session = await startSplitUpload(req.user!.id, body, folderId, sizeBytes, plan)
+      logUpload('split upload started', { sessionId: session.id, parts: plan.length })
+      return res.status(201).json({ sessionId: session.id, provider: 'google_drive', offset: 0, parts: plan.length })
+    }
 
     if (account.provider !== 'google_drive') {
       const session = await prisma.uploadSession.create({
@@ -345,7 +459,6 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
       return res.status(201).json({ sessionId: session.id, provider: account.provider, offset: 0 })
     }
 
-    const auth = await getAuthedGoogleClient(account)
     const appFolderId = await ensureGoogleAppFolder(account)
     let targetParentId = appFolderId
     if (folderId) {
@@ -356,29 +469,7 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
     }
 
     // Initiate Google Drive Resumable Session
-    const headers = new Headers()
-    const token = await auth.getAccessToken()
-    headers.set('Authorization', `Bearer ${token.token}`)
-    headers.set('Content-Type', 'application/json')
-    headers.set('X-Upload-Content-Type', body.mimeType)
-    headers.set('X-Upload-Content-Length', sizeBytes.toString())
-
-    const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        name: body.fileName,
-        parents: [targetParentId]
-      })
-    })
-
-    if (!initRes.ok) {
-      const errText = await initRes.text()
-      throw new Error(`Google API Init Error: ${errText}`)
-    }
-
-    const sessionUri = initRes.headers.get('location')
-    if (!sessionUri) throw new Error('Google API did not return Location header.')
+    const sessionUri = await openDriveSession(account, body.fileName, body.mimeType, sizeBytes, targetParentId)
 
     const session = await prisma.uploadSession.create({
       data: {
@@ -410,6 +501,22 @@ uploadRouter.get('/resumable/status/:id', requireAuth, async (req: AuthRequest, 
       return res.json({ status: 'completed', offset: session.sizeBytes.toString() })
     }
 
+    if (session.splitUpload) {
+      const split = session.splitUpload as unknown as SplitUpload
+      const index = split.parts.findIndex((part) => !part.providerFileId)
+      // shortcut: every part recorded but the file never completed (a crash in between) reports failed; finish the file here if that shows up.
+      if (index === -1) return res.json({ status: 'failed', offset: '0' })
+      const part = split.parts[index]
+      const account = await prisma.connectedAccount.findFirstOrThrow({ where: { id: part.accountId, userId: req.user!.id } })
+      const state = await driveSessionState(account, part.sessionUri, BigInt(part.sizeBytes))
+      if (state.fileId) {
+        // Drive finished the part but the response that would have recorded it was lost.
+        const file = await recordSplitPart(session.id, req.user!.id, split, index, state.fileId)
+        if (file) return res.json({ status: 'completed', offset: session.sizeBytes.toString() })
+      }
+      return res.json({ status: 'uploading', offset: (BigInt(part.byteOffset) + state.offset).toString() })
+    }
+
     if (!session.googleSessionUri || !session.targetConnectedAccountId) {
       return res.json({ status: 'uploading', offset: '0' })
     }
@@ -417,32 +524,11 @@ uploadRouter.get('/resumable/status/:id', requireAuth, async (req: AuthRequest, 
     const account = await prisma.connectedAccount.findFirstOrThrow({
       where: { id: session.targetConnectedAccountId, userId: req.user!.id }
     })
-    const auth = await getAuthedGoogleClient(account)
-    const token = await auth.getAccessToken()
 
     // Query Google Drive for uploaded offset
-    const queryHeaders = new Headers()
-    queryHeaders.set('Authorization', `Bearer ${token.token}`)
-    queryHeaders.set('Content-Range', `bytes */${session.sizeBytes}`)
-
-    const queryRes = await fetch(session.googleSessionUri, {
-      method: 'PUT',
-      headers: queryHeaders
-    })
-
-    if (queryRes.status === 308) {
-      const range = queryRes.headers.get('range')
-      if (range) {
-        // e.g. bytes=0-1048575
-        const parts = range.split('-')
-        const lastByte = BigInt(parts[1])
-        return res.json({ status: 'uploading', offset: (lastByte + 1n).toString() })
-      }
-    } else if (queryRes.ok) {
-      return res.json({ status: 'completed', offset: session.sizeBytes.toString() })
-    }
-
-    return res.json({ status: 'uploading', offset: '0' })
+    const state = await driveSessionState(account, session.googleSessionUri, session.sizeBytes)
+    if (state.fileId) return res.json({ status: 'completed', offset: session.sizeBytes.toString() })
+    return res.json({ status: 'uploading', offset: state.offset.toString() })
   } catch (error) {
     return res.json({ status: 'failed', offset: '0' })
   }
@@ -468,6 +554,30 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     const endByte = BigInt(match[2])
     const totalBytes = BigInt(match[3])
 
+    if (session.splitUpload) {
+      const split = session.splitUpload as unknown as SplitUpload
+      const index = partForChunk(split.parts.map((part) => ({ byteOffset: BigInt(part.byteOffset), sizeBytes: BigInt(part.sizeBytes) })), startByte, endByte)
+      if (totalBytes !== session.sizeBytes || endByte < startByte || index === -1) return res.status(400).json({ code: 'INVALID_CONTENT_RANGE', message: 'Content-Range does not match this upload.' })
+      if (index === 'crosses') return res.status(400).json({ code: 'CHUNK_CROSSES_PART', message: 'Chunk crosses a part boundary; send chunks of 5 MiB.' })
+
+      const part = split.parts[index]
+      const partOffset = BigInt(part.byteOffset)
+      const account = await prisma.connectedAccount.findFirstOrThrow({ where: { id: part.accountId, userId: req.user!.id } })
+      const putRes = await putDriveChunk(account, part.sessionUri, `bytes ${startByte - partOffset}-${endByte - partOffset}/${part.sizeBytes}`, endByte - startByte + 1n, req)
+
+      if (putRes.status === 308) return res.json({ status: 'uploading', offset: (endByte + 1n).toString() })
+      if (putRes.ok) {
+        const partMeta = await putRes.json() as { id: string }
+        const file = await recordSplitPart(session.id, req.user!.id, split, index, partMeta.id)
+        if (file) return res.status(201).json({ status: 'completed', file: { ...file, sizeBytes: file.sizeBytes.toString() } })
+        return res.json({ status: 'uploading', offset: (endByte + 1n).toString() })
+      }
+
+      const errorMsg = await putRes.text()
+      await prisma.uploadSession.update({ where: { id: session.id }, data: { status: 'failed', errorMessage: errorMsg } })
+      return res.status(putRes.status).json({ code: 'UPLOAD_FAILED', message: errorMsg })
+    }
+
     if (!session.googleSessionUri || !session.targetConnectedAccountId) {
       return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', message: 'Only Google Drive resumable uploads supported.' })
     }
@@ -475,21 +585,8 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     const account = await prisma.connectedAccount.findFirstOrThrow({
       where: { id: session.targetConnectedAccountId, userId: req.user!.id }
     })
-    const auth = await getAuthedGoogleClient(account)
-    const token = await auth.getAccessToken()
 
-    // Stream chunk body from client to Google Drive resumable URI
-    const putHeaders = new Headers()
-    putHeaders.set('Authorization', `Bearer ${token.token}`)
-    putHeaders.set('Content-Range', rangeHeader)
-    putHeaders.set('Content-Length', (endByte - startByte + 1n).toString())
-
-    const putRes = await fetch(session.googleSessionUri, {
-      method: 'PUT',
-      headers: putHeaders,
-      body: req as any,
-      duplex: 'half'
-    } as any)
+    const putRes = await putDriveChunk(account, session.googleSessionUri, rangeHeader, endByte - startByte + 1n, req)
 
     if (putRes.status === 308) {
       return res.json({ status: 'uploading', offset: (endByte + 1n).toString() })

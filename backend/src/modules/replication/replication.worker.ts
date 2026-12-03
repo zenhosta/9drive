@@ -16,6 +16,7 @@ const retryAt = new Map<string, number>()
 let running = false
 
 type BlobWithAccount = FileBlob & { connectedAccount: ConnectedAccount }
+type Part = { partIndex: number; byteOffset: bigint; sizeBytes: bigint; name: string }
 
 function log(message: string, metadata?: Record<string, unknown>) {
   console.info('[replication]', message, metadata ?? '')
@@ -49,12 +50,13 @@ async function tick() {
       const { userId } = policy
       const copies = Math.min(policy.copies, await prisma.connectedAccount.count({ where: { userId, status: 'connected' } }))
       if (copies <= 1) continue
-      // Google Docs-type files have no stored bytes to copy.
+      // Files with a part that has too few healthy copies. Google Docs-type files have no stored bytes to copy.
       const files = await prisma.$queryRaw<Array<{ id: string }>>`
         SELECT f.id FROM files f
         WHERE f.user_id = ${userId} AND f.status = 'active' AND f.mime_type NOT LIKE 'application/vnd.google-apps.%'
-          AND (SELECT COUNT(*) FROM file_blobs b JOIN connected_accounts a ON a.id = b.connected_account_id
-               WHERE b.file_id = f.id AND b.status = 'active' AND a.status = 'connected') < ${copies}
+          AND EXISTS (SELECT 1 FROM file_blobs b JOIN connected_accounts a ON a.id = b.connected_account_id
+                      WHERE b.file_id = f.id GROUP BY b.part_index
+                      HAVING SUM(b.status = 'active' AND a.status = 'connected') < ${copies})
         ORDER BY f.created_at`
       for (const { id } of files) {
         if ((retryAt.get(id) ?? 0) > Date.now()) continue
@@ -80,23 +82,35 @@ async function replicateFile(fileId: string) {
   if (!file || file.status !== 'active') return
   // More copies than connected accounts can't be made, so don't keep failing on them.
   const copies = Math.min(file.user.uploadRoutingPolicy?.copies ?? 1, await prisma.connectedAccount.count({ where: { userId: file.userId, status: 'connected' } }))
-  const healthy = file.blobs
-    .filter((blob) => blob.status === 'active' && blob.connectedAccount.status === 'connected')
-    .sort((a, b) => Number(b.providerFileId === file.providerFileId) - Number(a.providerFileId === file.providerFileId))
-  const source = healthy[0]
-  if (!source) throw new Error('No readable copy on a connected account.')
+  // Each part of a split file is copied on its own; a whole file is one part.
+  const partIndexes = [...new Set(file.blobs.map((blob) => blob.partIndex))].sort((a, b) => a - b)
+  for (const partIndex of partIndexes) {
+    const blobs = file.blobs.filter((blob) => blob.partIndex === partIndex)
+    const healthy = blobs
+      .filter((blob) => blob.status === 'active' && blob.connectedAccount.status === 'connected')
+      .sort((a, b) => Number(b.providerFileId === file.providerFileId) - Number(a.providerFileId === file.providerFileId))
+    const source = healthy[0]
+    if (!source) throw new Error(`No readable copy of part ${partIndex + 1} on a connected account.`)
+    const part: Part = {
+      partIndex,
+      byteOffset: source.byteOffset,
+      sizeBytes: source.sizeBytes,
+      name: partIndexes.length === 1 ? file.name : `${file.name}.9dpart-${partIndex + 1}-of-${partIndexes.length}`,
+    }
 
-  // A 'missing' copy's account may take a new copy; the row is reused.
-  const usedAccountIds = file.blobs.filter((blob) => blob.status !== 'missing').map((blob) => blob.connectedAccountId)
-  for (let made = healthy.length; made < copies; made += 1) {
-    const target = await selectAccount(file.userId, file.sizeBytes, undefined, undefined, usedAccountIds)
-    if (!target) throw new Error('No other connected account has room for another copy.')
-    usedAccountIds.push(target.id)
-    await copyTo(file, source, target, file.blobs.find((blob) => blob.connectedAccountId === target.id))
+    // A 'missing' copy's account may take a new copy; the row is reused.
+    const usedAccountIds = blobs.filter((blob) => blob.status !== 'missing').map((blob) => blob.connectedAccountId)
+    for (let made = healthy.length; made < copies; made += 1) {
+      const target = await selectAccount(file.userId, part.sizeBytes, undefined, undefined, usedAccountIds)
+      if (!target) throw new Error('No other connected account has room for another copy.')
+      usedAccountIds.push(target.id)
+      await copyTo(file, part, source, target, blobs.find((blob) => blob.connectedAccountId === target.id))
+    }
   }
 }
 
-async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAccount, oldBlob: BlobWithAccount | undefined) {
+async function copyTo(file: File, part: Part, source: BlobWithAccount, target: ConnectedAccount, oldBlob: BlobWithAccount | undefined) {
+  const mimeType = part.name === file.name ? file.mimeType : 'application/octet-stream'
   if (oldBlob) await deleteStoredCopy(blobAsFile(file, oldBlob)).catch(() => undefined)
 
   let providerFileId: string
@@ -104,27 +118,27 @@ async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAcco
   if (target.provider === 's3') {
     const config = await getS3ConfigForAccount(target.id, file.userId)
     // Own key per copy, so two S3 accounts on the same bucket never share an object.
-    providerFileId = buildS3ObjectKey(config, file.userId, randomUUID(), file.name)
+    providerFileId = buildS3ObjectKey(config, file.userId, randomUUID(), part.name)
     upload = async (body) => {
-      await uploadS3Object(config, providerFileId, body, file.mimeType)
+      await uploadS3Object(config, providerFileId, body, mimeType)
       return null
     }
   } else {
     // Created empty first so the Drive ID is recorded before any bytes move: sync then never mistakes it for a new file.
     const drive = google.drive({ version: 'v3', auth: await getAuthedGoogleClient(target) })
-    const created = await drive.files.create({ requestBody: { name: file.name, parents: [await ensureGoogleAppFolder(target)] }, fields: 'id' })
+    const created = await drive.files.create({ requestBody: { name: part.name, parents: [await ensureGoogleAppFolder(target)] }, fields: 'id' })
     if (!created.data.id) throw new Error('Google Drive did not return a file ID.')
     providerFileId = created.data.id
-    upload = async (body) => (await drive.files.update({ fileId: providerFileId, media: { mimeType: file.mimeType, body }, fields: 'md5Checksum' })).data.md5Checksum ?? null
+    upload = async (body) => (await drive.files.update({ fileId: providerFileId, media: { mimeType, body }, fields: 'md5Checksum' })).data.md5Checksum ?? null
   }
 
-  const key = { fileId_partIndex_connectedAccountId: { fileId: file.id, partIndex: 0, connectedAccountId: target.id } }
+  const key = { fileId_partIndex_connectedAccountId: { fileId: file.id, partIndex: part.partIndex, connectedAccountId: target.id } }
   const stored = { ...file, provider: target.provider, providerFileId, connectedAccountId: target.id, connectedAccount: target }
   try {
     await prisma.fileBlob.upsert({
       where: key,
-      create: { fileId: file.id, sizeBytes: file.sizeBytes, connectedAccountId: target.id, provider: target.provider, providerFileId, status: 'pending' },
-      update: { provider: target.provider, providerFileId, sizeBytes: file.sizeBytes, md5: null, status: 'pending' },
+      create: { fileId: file.id, partIndex: part.partIndex, byteOffset: part.byteOffset, sizeBytes: part.sizeBytes, connectedAccountId: target.id, provider: target.provider, providerFileId, status: 'pending' },
+      update: { provider: target.provider, providerFileId, byteOffset: part.byteOffset, sizeBytes: part.sizeBytes, md5: null, status: 'pending' },
     })
 
     const hash = createHash('md5')
@@ -138,7 +152,7 @@ async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAcco
     }), () => undefined)
     const remoteMd5 = await upload(counted)
     const md5 = hash.digest('hex')
-    if (bytes !== file.sizeBytes || (remoteMd5 !== null && remoteMd5 !== md5)) throw new Error('Copy does not match the original.')
+    if (bytes !== part.sizeBytes || (remoteMd5 !== null && remoteMd5 !== md5)) throw new Error('Copy does not match the original.')
 
     // Throws if the file was deleted meanwhile, which removes the copy below.
     await prisma.fileBlob.update({ where: key, data: { status: 'active', md5 } })
@@ -149,6 +163,6 @@ async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAcco
   }
 
   // Count the copy now; selectAccount's next quota sync replaces this estimate with the provider's figures.
-  await prisma.storageAccount.updateMany({ where: { connectedAccountId: target.id }, data: { usedBytes: { increment: file.sizeBytes }, availableBytes: { decrement: file.sizeBytes } } })
-  log('copy made', { fileId: file.id, accountId: target.id })
+  await prisma.storageAccount.updateMany({ where: { connectedAccountId: target.id }, data: { usedBytes: { increment: part.sizeBytes }, availableBytes: { decrement: part.sizeBytes } } })
+  log('copy made', { fileId: file.id, partIndex: part.partIndex, accountId: target.id })
 }

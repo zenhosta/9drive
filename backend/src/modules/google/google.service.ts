@@ -154,7 +154,8 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
     pageToken = response.data.nextPageToken ?? undefined
   } while (pageToken)
 
-  const existingFiles = await prisma.file.findMany({ where: { userId, connectedAccountId: account.id, provider: 'google_drive' } })
+  // Split files are left out: their parts are tracked as blobs below, and no single Drive object is the file.
+  const existingFiles = await prisma.file.findMany({ where: { userId, connectedAccountId: account.id, provider: 'google_drive', blobs: { none: { partIndex: { gt: 0 } } } } })
   const existingByProviderId = new Map(existingFiles.map((file) => [file.providerFileId, file]))
   const driveFileIds = new Set(driveFiles.map((file) => file.id))
   // Copies and parts of files whose primary is elsewhere: stored here, but not files of their own.

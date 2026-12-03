@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils'
 type StorageSummary = { totalBytes: string; usedBytes: string; availableBytes: string }
 type ConnectedAccount = { id: string; email: string; displayName?: string | null; provider: string; status: string; storageAccount?: { totalBytes: string | null; usedBytes: string; availableBytes: string | null; lastSyncedAt: string | null } | null }
 type RoutingMode = 'most_available' | 'round_robin' | 'priority'
-type RoutingPolicy = { mode: RoutingMode; priorityAccountIds: string[]; roundRobinCursor: number; copies: number }
+type RoutingPolicy = { mode: RoutingMode; priorityAccountIds: string[]; roundRobinCursor: number; copies: number; allowSplit: boolean }
 
 function providerLabel(provider: string) {
   if (provider === 's3') return 'S3 Storage'
@@ -46,7 +46,7 @@ function statusColor(percent: number) {
 export function QuotaTrackerPage() {
   const [summary, setSummary] = useState<StorageSummary | null>(null)
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
-  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>({ mode: 'most_available', priorityAccountIds: [], roundRobinCursor: 0, copies: 1 })
+  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>({ mode: 'most_available', priorityAccountIds: [], roundRobinCursor: 0, copies: 1, allowSplit: false })
   const [message, setMessage] = useState('')
   const [autoRefresh, setAutoRefresh] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -122,7 +122,7 @@ export function QuotaTrackerPage() {
 
   async function saveRoutingPolicy(nextPolicy: RoutingPolicy) {
     setRoutingPolicy(nextPolicy)
-    const data = await apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy', { method: 'PATCH', body: JSON.stringify({ mode: nextPolicy.mode, priorityAccountIds: nextPolicy.priorityAccountIds, copies: nextPolicy.copies }) })
+    const data = await apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy', { method: 'PATCH', body: JSON.stringify({ mode: nextPolicy.mode, priorityAccountIds: nextPolicy.priorityAccountIds, copies: nextPolicy.copies, allowSplit: nextPolicy.allowSplit }) })
     setRoutingPolicy(data.policy)
     setMessage('Upload routing policy updated.')
   }
@@ -181,6 +181,13 @@ export function QuotaTrackerPage() {
             {Array.from({ length: Math.min(10, Math.max(1, accounts.length, routingPolicy.copies)) }, (_, index) => index + 1).map((count) => <option key={count} value={count}>{count === 1 ? '1 (no extra copies)' : `${count} copies`}</option>)}
           </select>
         </div>
+        <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3">
+          <input type="checkbox" className="mt-1 h-4 w-4 accent-blue-600" checked={routingPolicy.allowSplit} onChange={(event) => saveRoutingPolicy({ ...routingPolicy, allowSplit: event.target.checked }).catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to update routing policy'))} />
+          <span>
+            <span className="block text-sm font-semibold">Split large files</span>
+            <span className="block text-sm text-slate-500">When no single Google Drive has room, spread the file across several. If any of those Drives is lost the whole file is lost, so keep 2 or more copies with this on.</span>
+          </span>
+        </label>
         <div className="mt-4 grid gap-3">
           {orderedAccounts().map((account, index) => <div key={account.id} className="flex flex-col gap-3 rounded-xl bg-slate-50 p-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-3">
