@@ -194,8 +194,9 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
   }
 
   const presentIds = [...driveFileIds]
-  await prisma.fileBlob.updateMany({ where: { connectedAccountId: account.id, status: 'active', providerFileId: { notIn: presentIds } }, data: { status: 'missing' } })
-  await prisma.fileBlob.updateMany({ where: { connectedAccountId: account.id, status: 'missing', providerFileId: { in: presentIds } }, data: { status: 'active' } })
+  // Only this user's files: the listing above covers only their folders.
+  await prisma.fileBlob.updateMany({ where: { connectedAccountId: account.id, file: { userId }, status: 'active', providerFileId: { notIn: presentIds } }, data: { status: 'missing' } })
+  await prisma.fileBlob.updateMany({ where: { connectedAccountId: account.id, file: { userId }, status: 'missing', providerFileId: { in: presentIds } }, data: { status: 'active' } })
 
   const missingActiveIds: string[] = []
   for (const file of existingFiles.filter((file) => file.status === 'active' && !driveFileIds.has(file.providerFileId))) {
