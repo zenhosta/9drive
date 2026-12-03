@@ -86,19 +86,18 @@ async function replicateFile(fileId: string) {
   const source = healthy[0]
   if (!source) throw new Error('No readable copy on a connected account.')
 
-  // A 'missing' copy's account may take a new copy; the row is reused.
+  // A 'missing' copy's account may take a new copy; the row is reused. The old object is never deleted:
+  // 'missing' is only what the last Drive sync saw, and if that was wrong the object is real data.
   const usedAccountIds = file.blobs.filter((blob) => blob.status !== 'missing').map((blob) => blob.connectedAccountId)
   for (let made = healthy.length; made < copies; made += 1) {
     const target = await selectAccount(file.userId, file.sizeBytes, undefined, undefined, usedAccountIds)
     if (!target) throw new Error('No other connected account has room for another copy.')
     usedAccountIds.push(target.id)
-    await copyTo(file, source, target, file.blobs.find((blob) => blob.connectedAccountId === target.id))
+    await copyTo(file, source, target)
   }
 }
 
-async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAccount, oldBlob: BlobWithAccount | undefined) {
-  if (oldBlob) await deleteStoredCopy(blobAsFile(file, oldBlob)).catch(() => undefined)
-
+async function copyTo(file: File, source: BlobWithAccount, target: ConnectedAccount) {
   let providerFileId: string
   let upload: (body: Readable) => Promise<string | null>
   if (target.provider === 's3') {
