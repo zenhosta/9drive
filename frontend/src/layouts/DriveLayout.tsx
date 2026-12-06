@@ -533,8 +533,8 @@ export function DriveLayout() {
               </div>
               {uploadProgress.files.length > 0 ? (
                 <div className="mt-4 grid max-h-64 gap-3 overflow-y-auto pr-1 text-slate-950">
-                  {uploadProgress.files.map((file, index) => (
-                    <div key={`${file.name}-${file.size}-${index}`} className="grid gap-1 rounded-xl bg-slate-50 p-3">
+                  {uploadProgress.files.map((file) => (
+                    <div key={file.id} className="grid gap-1 rounded-xl bg-slate-50 p-3">
                       <div className="flex min-w-0 items-center justify-between gap-3 text-sm">
                         <p className="min-w-0 flex-1 truncate font-semibold" title={file.name}>{file.name}</p>
                         <span className="shrink-0 text-xs text-slate-500">{file.percent}%</span>
@@ -543,7 +543,7 @@ export function DriveLayout() {
                         <span>{formatBytes(file.size)}</span>
                         <div className="flex items-center gap-2">
                           {file.status === 'error' && (
-                            <Button variant="default" className="h-6 px-2 text-[11px] font-extrabold text-white bg-blue-600 hover:bg-blue-700 shadow-none border-none" onClick={() => retryFailedUpload(file.name)}>
+                            <Button variant="default" className="h-6 px-2 text-[11px] font-extrabold text-white bg-blue-600 hover:bg-blue-700 shadow-none border-none" onClick={() => retryFailedUpload(file.id)}>
                               Retry
                             </Button>
                           )}

@@ -1,18 +1,19 @@
-import { createContext, useContext, useState, type ReactNode } from 'react'
+import { createContext, useContext, useRef, useState, type ReactNode } from 'react'
 import { API_URL, apiFetch } from '@/lib/api'
 import { getAccessToken } from '@/lib/auth'
 
 export type UploadProgressStatus = 'uploading' | 'done' | 'error' | 'partial'
-export type UploadProgressFile = { name: string; size: number; percent: number; status: UploadProgressStatus }
+export type UploadProgressFile = { id: number; name: string; size: number; percent: number; status: UploadProgressStatus }
 export type UploadProgressState = { open: boolean; fileName: string; percent: number; status: UploadProgressStatus; files: UploadProgressFile[] }
 
-type ResumableSession = { sessionId: string; file: File; folderId?: string | null; targetAccountId?: string | null }
+type UploadFile = { file: File; path: string; folderId: string | null }
+type ResumableSession = { sessionId: string; file: File; folderId: string | null; targetAccountId?: string | null }
 
 type UploadContextType = {
   uploadProgress: UploadProgressState
   setUploadProgress: React.Dispatch<React.SetStateAction<UploadProgressState>>
-  uploadFiles: (files: File[], folderId: string | null, targetAccountId?: string | null) => Promise<void>
-  retryFailedUpload: (fileName: string) => Promise<void>
+  uploadFiles: (files: UploadFile[], targetAccountId?: string | null) => Promise<void>
+  retryFailedUpload: (uploadId: number) => Promise<void>
 }
 
 const UploadContext = createContext<UploadContextType | undefined>(undefined)
@@ -25,18 +26,17 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     status: 'uploading',
     files: []
   })
-  const [resumableSessions, setResumableSessions] = useState<Record<string, ResumableSession>>({})
+  const resumableSessions = useRef(new Map<number, ResumableSession>())
+  const nextUploadId = useRef(0)
 
-  async function uploadSingleFileResumable(file: File, folderId: string | null, onProgress: (percent: number) => void, sessionIdToRetry?: string, targetAccountId?: string | null) {
+  async function uploadSingleFileResumable(uploadId: number, file: File, folderId: string | null, onProgress: (percent: number) => void, sessionIdToRetry?: string, targetAccountId?: string | null) {
     const CHUNK_SIZE = 5 * 1024 * 1024 // 5MB chunks (must be multiple of 256KB for Google Drive)
     let sessionId = sessionIdToRetry || ''
     let startOffset = 0
 
     // Pre-save session parameters so that retry is functional even if the init API call fails
-    setResumableSessions(prev => ({
-      ...prev,
-      [file.name]: { sessionId, file, folderId, targetAccountId }
-    }))
+    const session = { sessionId, file, folderId, targetAccountId }
+    resumableSessions.current.set(uploadId, session)
 
     // 1. Initialize or get status
     if (!sessionId) {
@@ -52,15 +52,13 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       })
       sessionId = initData.sessionId
       // Update session with the active sessionId
-      setResumableSessions(prev => ({
-        ...prev,
-        [file.name]: { sessionId, file, folderId, targetAccountId }
-      }))
+      session.sessionId = sessionId
     } else {
       const statusData = await apiFetch<{ status: string; offset: string }>(`/uploads/resumable/status/${sessionId}`)
       startOffset = Number(statusData.offset)
       if (statusData.status === 'completed') {
         onProgress(100)
+        resumableSessions.current.delete(uploadId)
         return
       }
     }
@@ -88,6 +86,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       const resData = await response.json() as { status: string; offset?: string }
       if (resData.status === 'completed') {
         onProgress(100)
+        resumableSessions.current.delete(uploadId)
         break
       }
 
@@ -97,28 +96,27 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function uploadFiles(filesToUpload: File[], targetFolderId: string | null, targetAccountId?: string | null) {
+  async function uploadFiles(filesToUpload: UploadFile[], targetAccountId?: string | null) {
     if (filesToUpload.length === 0) return
+
+    resumableSessions.current.clear()
+    const uploads = filesToUpload.map(upload => ({ ...upload, id: nextUploadId.current++ }))
 
     // Setup initial status
     setUploadProgress({
       open: true,
-      fileName: filesToUpload.length === 1 ? filesToUpload[0].name : `${filesToUpload.length} files`,
+      fileName: uploads.length === 1 ? uploads[0].path : `${uploads.length} files`,
       percent: 0,
       status: 'uploading',
-      files: filesToUpload.map(f => ({ name: f.name, size: f.size, percent: 0, status: 'uploading' }))
+      files: uploads.map(({ id, path, file }) => ({ id, name: path, size: file.size, percent: 0, status: 'uploading' }))
     })
 
     // Upload files sequentially
-    for (let i = 0; i < filesToUpload.length; i++) {
-      const file = filesToUpload[i]
+    for (const { id, file, folderId } of uploads) {
       try {
-        await uploadSingleFileResumable(file, targetFolderId, (filePercent) => {
+        await uploadSingleFileResumable(id, file, folderId, (filePercent) => {
           setUploadProgress((current) => {
-            const nextFiles = [...current.files]
-            if (nextFiles[i]) {
-              nextFiles[i] = { ...nextFiles[i], percent: filePercent, status: filePercent >= 100 ? 'done' : 'uploading' }
-            }
+            const nextFiles = current.files.map(f => f.id === id ? { ...f, percent: filePercent, status: filePercent >= 100 ? 'done' as const : 'uploading' as const } : f)
             const overallPercent = Math.round(nextFiles.reduce((sum, f) => sum + f.percent, 0) / nextFiles.length)
             return {
               ...current,
@@ -130,14 +128,10 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         console.error('File upload failed:', file.name, err)
         setUploadProgress((current) => {
-          const nextFiles = [...current.files]
-          if (nextFiles[i]) {
-            nextFiles[i] = { ...nextFiles[i], status: 'error' }
-          }
           return {
             ...current,
             status: 'partial',
-            files: nextFiles
+            files: current.files.map(f => f.id === id ? { ...f, status: 'error' } : f)
           }
         })
       }
@@ -148,12 +142,12 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     window.dispatchEvent(new Event('9drive:upload-completed'))
   }
 
-  async function retryFailedUpload(fileName: string) {
-    const session = resumableSessions[fileName]
+  async function retryFailedUpload(uploadId: number) {
+    const session = resumableSessions.current.get(uploadId)
     if (!session) return
 
     setUploadProgress((current) => {
-      const nextFiles = current.files.map(f => f.name === fileName ? { ...f, status: 'uploading' as const } : f)
+      const nextFiles = current.files.map(f => f.id === uploadId ? { ...f, status: 'uploading' as const } : f)
       return {
         ...current,
         status: 'uploading',
@@ -162,13 +156,9 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     })
 
     try {
-      const fileIndex = uploadProgress.files.findIndex(f => f.name === fileName)
-      await uploadSingleFileResumable(session.file, session.folderId || null, (filePercent) => {
+      await uploadSingleFileResumable(uploadId, session.file, session.folderId, (filePercent) => {
         setUploadProgress((current) => {
-          const nextFiles = [...current.files]
-          if (nextFiles[fileIndex]) {
-            nextFiles[fileIndex] = { ...nextFiles[fileIndex], percent: filePercent, status: filePercent >= 100 ? 'done' : 'uploading' }
-          }
+          const nextFiles = current.files.map(f => f.id === uploadId ? { ...f, percent: filePercent, status: filePercent >= 100 ? 'done' as const : 'uploading' as const } : f)
           const overallPercent = Math.round(nextFiles.reduce((sum, f) => sum + f.percent, 0) / nextFiles.length)
           const allDone = nextFiles.every(f => f.status === 'done')
           return {
@@ -183,9 +173,9 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       window.dispatchEvent(new Event('9drive:storage-changed'))
       window.dispatchEvent(new Event('9drive:upload-completed'))
     } catch (err) {
-      console.error('Retry upload failed:', fileName, err)
+      console.error('Retry upload failed:', session.file.name, err)
       setUploadProgress((current) => {
-        const nextFiles = current.files.map(f => f.name === fileName ? { ...f, status: 'error' as const } : f)
+        const nextFiles = current.files.map(f => f.id === uploadId ? { ...f, status: 'error' as const } : f)
         return {
           ...current,
           status: 'partial',
