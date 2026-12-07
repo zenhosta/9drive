@@ -16,6 +16,7 @@ import { PageHeader } from '@/components/drive/PageHeader'
 import { Input } from '@/components/ui/input'
 import { API_URL, apiFetch, formatBytes, formatDate } from '@/lib/api'
 import { getAccessToken } from '@/lib/auth'
+import { prepareFolderUpload, readDroppedFiles, selectFiles, type UploadSelection } from '@/lib/folder-upload'
 import { createPlyr, ensurePlyr } from '@/lib/plyr'
 import { getPreviewKind, officeViewerUrl } from '@/lib/preview'
 import type { FileItem, FolderItem } from '@/data/drive-data'
@@ -97,7 +98,12 @@ export function AllFilesPage() {
   const [files, setFiles] = useState<FileItem[]>([])
   const [folders, setFolders] = useState<FolderItem[]>([])
   const [allFolders, setAllFolders] = useState<FolderItem[]>([])
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([])
+  const [uploadSelection, setUploadSelection] = useState<UploadSelection>({ files: [], emptyFolders: [] })
+  const [readingDrop, setReadingDrop] = useState(false)
+  const [uploadSelectionError, setUploadSelectionError] = useState('')
+  const folderInput = useRef<HTMLInputElement>(null)
+  const pendingDrop = useRef<AbortController | null>(null)
+  const selectedFiles = uploadSelection.files
   const [selectedFolderId, setSelectedFolderId] = useState('')
   const [isUploadDragging, setIsUploadDragging] = useState(false)
   const [folderName, setFolderName] = useState('')
@@ -277,23 +283,27 @@ export function AllFilesPage() {
 
   async function uploadFile(event: FormEvent) {
     event.preventDefault()
-    if (selectedFiles.length === 0) return
+    if (loading || readingDrop || (selectedFiles.length === 0 && uploadSelection.emptyFolders.length === 0)) return
     setLoading(true)
     setMessage('')
 
-    const uploadingFiles = [...selectedFiles]
-    const targetFolderId = activeFolderId || selectedFolderId
+    const targetFolderId = activeFolderId || selectedFolderId || null
     const targetAccountId = selectedTargetAccountId || null
 
-    setSelectedFiles([])
     setSelectedFolderId('')
     setSelectedTargetAccountId('')
-    setUploadOpen(false)
+    closeUpload()
 
     try {
-      await uploadFiles(uploadingFiles, targetFolderId, targetAccountId)
+      const uploads = await prepareFolderUpload(uploadSelection, targetFolderId, async (name, parentId) => {
+        const { folder } = await apiFetch<{ folder: BackendFolder }>('/folders', { method: 'POST', body: JSON.stringify({ name, parentId }) })
+        return folder.id
+      })
+      if (uploads.length > 0) await uploadFiles(uploads, targetAccountId)
+      else await loadFolders()
     } catch (err) {
-      console.error('Upload initiation failed:', err)
+      setMessage(err instanceof Error ? err.message : 'Could not prepare the upload')
+      await loadFolders().catch(() => undefined)
     } finally {
       setLoading(false)
     }
@@ -324,23 +334,49 @@ export function AllFilesPage() {
     }
   }
 
-  function selectUploadFiles(files: FileList | File[] | null | undefined) {
-    if (!files) return
-    const nextFiles = Array.from(files)
-    if (nextFiles.length === 0) return
-    setSelectedFiles(nextFiles)
+  function selectUploadFiles(input: HTMLInputElement) {
+    if (!input.files?.length) return
+    setUploadSelection(selectFiles(input.files))
+    setUploadSelectionError('')
+    input.value = ''
   }
 
   function removeUploadFile(index: number) {
-    setSelectedFiles((files) => files.filter((_, fileIndex) => fileIndex !== index))
+    setUploadSelection(selection => ({ ...selection, files: selection.files.filter((_, fileIndex) => fileIndex !== index) }))
   }
 
-  function handleUploadDrag(event: DragEvent<HTMLLabelElement>) {
+  function closeUpload() {
+    pendingDrop.current?.abort()
+    pendingDrop.current = null
+    setReadingDrop(false)
+    setIsUploadDragging(false)
+    setUploadSelection({ files: [], emptyFolders: [] })
+    setUploadSelectionError('')
+    setUploadOpen(false)
+  }
+
+  async function handleUploadDrag(event: DragEvent<HTMLLabelElement>) {
     event.preventDefault()
     event.stopPropagation()
     if (event.type === 'dragenter' || event.type === 'dragover') setIsUploadDragging(true)
     if (event.type === 'dragleave' || event.type === 'drop') setIsUploadDragging(false)
-    if (event.type === 'drop') selectUploadFiles(event.dataTransfer.files)
+    if (event.type !== 'drop' || pendingDrop.current) return
+
+    const drop = new AbortController()
+    pendingDrop.current = drop
+    setReadingDrop(true)
+    setUploadSelectionError('')
+    try {
+      const selection = await readDroppedFiles(event.dataTransfer)
+      if (!drop.signal.aborted && (selection.files.length || selection.emptyFolders.length)) setUploadSelection(selection)
+    } catch {
+      if (!drop.signal.aborted) setUploadSelectionError('Could not read the dropped files or folders.')
+    } finally {
+      if (!drop.signal.aborted) {
+        pendingDrop.current = null
+        setReadingDrop(false)
+      }
+    }
   }
 
 
@@ -735,14 +771,17 @@ export function AllFilesPage() {
       <FolderContextMenu x={folderContextMenu.x} y={folderContextMenu.y} folder={folderContextMenu.folder} onClose={() => setFolderContextMenu({ x: 0, y: 0, folder: null })} onCut={() => cutSelectedFolder(activeFolderForMenu)} onRename={() => { setFolderRenameValue(activeFolderForMenu?.name ?? ''); setFolderRenameColor(normalizeFolderColor(activeFolderForMenu?.color)); setFolderRenameIconUrl(activeFolderForMenu?.iconUrl ?? defaultFolderIconUrl); setFolderRenameOpen(true); setFolderContextMenu({ x: 0, y: 0, folder: null }) }} onInvite={inviteToFolder} onCopyLink={copyFolderLink} onDelete={() => { setFolderDeleteOpen(true); setFolderContextMenu({ x: 0, y: 0, folder: null }) }} />
       <FileDetailsDrawer open={detailOpen} file={activeFile} onClose={() => setDetailOpen(false)} />
 
-      <DummyModal open={uploadOpen} title="Upload File" description="Stream file directly to selected Google Drive account." onClose={() => setUploadOpen(false)}>
+      <DummyModal open={uploadOpen} title="Upload files and folders" description="Upload files to 9Drive and keep your folder structure." onClose={closeUpload}>
         <form onSubmit={uploadFile} className="grid gap-4">
            <label onDragEnter={handleUploadDrag} onDragOver={handleUploadDrag} onDragLeave={handleUploadDrag} onDrop={handleUploadDrag} className={isUploadDragging ? 'grid cursor-pointer gap-3 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-50 p-4 text-center transition sm:p-6' : 'grid cursor-pointer gap-3 rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50 p-4 text-center transition hover:border-blue-300 hover:bg-blue-50/50 sm:p-6'}>
             <Upload className={isUploadDragging ? 'mx-auto h-8 w-8 text-blue-600' : 'mx-auto h-8 w-8 text-slate-500'} />
-            <span className="text-sm font-extrabold text-slate-950">Drop file here or click to browse</span>
-            <span className="text-xs text-slate-500">Metadata is sent before the file so upload can stream directly to Google Drive.</span>
-            <Input type="file" className="sr-only" multiple onChange={(event) => selectUploadFiles(event.target.files)} required={selectedFiles.length === 0} />
+            <span className="text-sm font-extrabold text-slate-950">Drop files or folders here, or click to browse files</span>
+            <Input type="file" className="sr-only" multiple disabled={readingDrop} onChange={(event) => selectUploadFiles(event.currentTarget)} />
           </label>
+          <input type="file" hidden ref={(input) => { folderInput.current = input; if (input) input.webkitdirectory = true }} onChange={(event) => selectUploadFiles(event.currentTarget)} />
+          <Button type="button" variant="outline" disabled={readingDrop} onClick={() => folderInput.current?.click()}>Choose folder</Button>
+          {readingDrop && <p role="status" className="text-sm text-slate-500">Reading dropped files and folders…</p>}
+          {uploadSelectionError && <p role="alert" className="text-sm text-red-600">{uploadSelectionError}</p>}
           <label className="grid gap-2 text-sm font-semibold">
             Target Storage Account
             <select
@@ -759,8 +798,9 @@ export function AllFilesPage() {
             </select>
           </label>
           {activeFolder ? <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">Uploading to: <b>{activeFolder.name}</b></p> : <label className="grid gap-2 text-sm font-semibold">Virtual Folder<select className="h-11 rounded-xl border border-slate-200 px-3 text-sm bg-white" value={selectedFolderId} onChange={(event) => setSelectedFolderId(event.target.value)}><option value="">No folder</option>{allFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}</select></label>}
-          {selectedFiles.length > 0 ? <div className="grid max-h-56 gap-2 overflow-y-auto rounded-xl bg-slate-50 p-3 text-sm text-slate-600"><div className="flex items-center justify-between gap-3"><span className="font-bold text-slate-950">{selectedFiles.length} selected</span><span className="shrink-0">{formatBytes(selectedFiles.reduce((total, file) => total + file.size, 0))}</span></div>{selectedFiles.map((file, index) => <div key={`${file.name}-${file.size}-${index}`} className="flex min-w-0 items-center justify-between gap-3 rounded-lg bg-white px-3 py-2"><span className="min-w-0 flex-1 truncate" title={file.name}>{file.name}</span><span className="shrink-0 text-xs text-slate-500">{formatBytes(file.size)}</span><button type="button" className="shrink-0 text-slate-500 hover:text-red-600" onClick={() => removeUploadFile(index)} aria-label={`Remove ${file.name}`}><X className="h-4 w-4" /></button></div>)}</div> : null}
-          <div className="grid gap-3 sm:flex sm:justify-end"><Button type="button" variant="outline" onClick={() => setUploadOpen(false)}>Cancel</Button><Button disabled={loading || selectedFiles.length === 0}>{loading ? 'Uploading...' : `Upload${selectedFiles.length > 1 ? ` ${selectedFiles.length} files` : ''}`}</Button></div>
+          {selectedFiles.length > 0 ? <div className="grid max-h-56 gap-2 overflow-y-auto rounded-xl bg-slate-50 p-3 text-sm text-slate-600"><div className="flex items-center justify-between gap-3"><span className="font-bold text-slate-950">{selectedFiles.length} selected</span><span className="shrink-0">{formatBytes(selectedFiles.reduce((total, { file }) => total + file.size, 0))}</span></div>{selectedFiles.map(({ file, path }, index) => <div key={`${path}-${index}`} className="flex min-w-0 items-center justify-between gap-3 rounded-lg bg-white px-3 py-2"><span className="min-w-0 flex-1 truncate" title={path}>{path}</span><span className="shrink-0 text-xs text-slate-500">{formatBytes(file.size)}</span><button type="button" className="shrink-0 text-slate-500 hover:text-red-600" onClick={() => removeUploadFile(index)} aria-label={`Remove ${path}`}><X className="h-4 w-4" /></button></div>)}</div> : null}
+          {uploadSelection.emptyFolders.length > 0 && <p className="text-sm text-slate-500">{uploadSelection.emptyFolders.length} empty folders selected</p>}
+          <div className="grid gap-3 sm:flex sm:justify-end"><Button type="button" variant="outline" onClick={closeUpload}>Cancel</Button><Button disabled={loading || readingDrop || (selectedFiles.length === 0 && uploadSelection.emptyFolders.length === 0)}>{loading ? 'Uploading...' : 'Upload'}</Button></div>
         </form>
       </DummyModal>
        <DummyModal open={folderOpen} title="New Folder" description="Create a virtual folder for organizing files." onClose={() => setFolderOpen(false)}>
