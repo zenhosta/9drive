@@ -75,6 +75,7 @@ Try the live preview at **[9drive.zenhosta.com](https://9drive.zenhosta.com)**.
 - Google Drive and S3-compatible storage in one dashboard. S3 works with AWS S3, Cloudflare R2, MinIO, Wasabi, Backblaze B2, or any custom endpoint.
 - Combined quota summary plus a per-account Quota Tracker.
 - Upload routing policies: *most available*, *round-robin*, or *priority order*.
+- With *most available*, 9Drive plans automatic Google Drive batches before uploading. It keeps files whole and preserves the upload order. If a single file won't fit, the web app can suggest files to review for a manual move. It never moves or deletes them for you.
 - Google Drive uploads land in a root folder called `9drive`. A manual **Sync Drive** button brings changes you made in Google Drive back into 9Drive.
 
 **Files**
@@ -396,7 +397,7 @@ Files         GET  /files · /files?folderId=<id> · /files?q=<search> · GET /f
               POST /files/:id/preview-token · GET /files/:id/view-url · GET /files/:id/download
               GET  /files/preview/:token
 
-Uploads       POST /uploads
+Uploads       POST /uploads · POST /uploads/plan
               POST /uploads/resumable/init · PUT /uploads/resumable/chunk/:id · GET /uploads/resumable/status/:id
 
 Invites       GET /invites · POST /invites · DELETE /invites/:id
