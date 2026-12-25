@@ -543,7 +543,7 @@ export function DriveLayout() {
                         <span>{formatBytes(file.size)}</span>
                         <div className="flex items-center gap-2">
                           {file.status === 'error' && (
-                            <Button variant="default" className="h-6 px-2 text-[11px] font-extrabold text-white bg-blue-600 hover:bg-blue-700 shadow-none border-none" onClick={() => retryFailedUpload(file.name)}>
+                            <Button variant="default" className="h-6 px-2 text-[11px] font-extrabold text-white bg-blue-600 hover:bg-blue-700 shadow-none border-none" onClick={() => retryFailedUpload(index)}>
                               Retry
                             </Button>
                           )}
@@ -552,6 +552,9 @@ export function DriveLayout() {
                           </span>
                         </div>
                       </div>
+                      {file.status === 'error' && file.error && (
+                        <p role="alert" className="text-xs leading-relaxed text-red-700 [overflow-wrap:anywhere]">{file.error}</p>
+                      )}
                       <div className="h-1.5 rounded-full bg-slate-200">
                         <div className={file.status === 'error' ? 'h-full rounded-full bg-red-500' : file.status === 'done' ? 'h-full rounded-full bg-emerald-500' : 'h-full rounded-full bg-blue-600'} style={{ width: `${file.percent}%` }} />
                       </div>

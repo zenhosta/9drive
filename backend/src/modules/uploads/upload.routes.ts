@@ -10,6 +10,7 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.
 import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
 import { buildS3ObjectKey, getS3ConfigForAccount, syncS3Quota, uploadS3Object } from '../s3/s3.service.js'
 import { createAuditLog } from '../../utils/audit.js'
+import { planWholeFiles, suggestRelocation } from './whole-file-plan.js'
 
 export const uploadRouter = Router()
 
@@ -51,13 +52,15 @@ function byPriority<T extends { account: { id: string; createdAt: Date } }>(item
   })
 }
 
-async function selectAccount(userId: string, sizeBytes: bigint, reservedBytesByAccount = new Map<string, bigint>(), targetAccountId?: string | null) {
-  const accounts = await prisma.connectedAccount.findMany({
+async function loadAccounts(userId: string, targetAccountId?: string | null) {
+  const query = () => prisma.connectedAccount.findMany({
     where: { userId, provider: { in: ['google_drive', 's3'] }, status: 'connected', ...(targetAccountId ? { id: targetAccountId } : {}) },
     include: { storageAccount: true },
   })
 
+  const accounts = await query()
   const stale = accounts.filter((account) => !account.storageAccount?.lastSyncedAt || account.storageAccount.lastSyncedAt.getTime() < Date.now() - 5 * 60_000)
+  if (!stale.length) return accounts
   await Promise.allSettled(stale.map(async (account) => {
     try {
       if (account.provider === 's3') {
@@ -74,13 +77,40 @@ async function selectAccount(userId: string, sizeBytes: bigint, reservedBytesByA
     }
   }))
 
-  const fresh = await prisma.connectedAccount.findMany({
-    where: { userId, provider: { in: ['google_drive', 's3'] }, status: 'connected' },
-    include: { storageAccount: true },
-  })
+  return query()
+}
 
-  const eligible = fresh
-    .map((account) => ({ account, availableBytes: account.storageAccount?.availableBytes === null || account.storageAccount?.availableBytes === undefined ? null : account.storageAccount.availableBytes - (reservedBytesByAccount.get(account.id) ?? 0n) }))
+type Accounts = Awaited<ReturnType<typeof loadAccounts>>
+
+async function planBatch(userId: string, accounts: Accounts, sizes: bigint[]) {
+  if (sizes.length < 2 || sizes.some(size => size <= 0n || size > BigInt(env.MAX_UPLOAD_BYTES))) return null
+  if (accounts.length < 2) return null
+  const policy = await prisma.uploadRoutingPolicy.findUnique({ where: { userId } })
+  if (policy && policy.mode !== 'most_available') return null
+
+  const capacities = []
+  for (const account of accounts) {
+    const availableBytes = account.storageAccount?.availableBytes
+    // Mixed providers and unknown limits keep the existing per-file behavior.
+    if (account.provider !== 'google_drive' || availableBytes == null) return null
+    capacities.push({ id: account.id, availableBytes })
+  }
+  return planWholeFiles(capacities, sizes)
+}
+
+type RoutingOptions = {
+  targetAccountId?: string | null
+  plannedAccountId?: string | null
+  reservedBytesByAccount?: Map<string, bigint>
+}
+
+async function selectAccount(userId: string, accounts: Accounts, sizeBytes: bigint, options: RoutingOptions) {
+  const { targetAccountId, plannedAccountId, reservedBytesByAccount } = options
+  const eligible = accounts
+    .map(account => {
+      const free = account.storageAccount?.availableBytes
+      return { account, availableBytes: free == null ? null : free - (reservedBytesByAccount?.get(account.id) ?? 0n) }
+    })
     .filter(({ availableBytes }) => availableBytes === null || availableBytes >= sizeBytes)
 
   if (eligible.length === 0) return null
@@ -103,6 +133,12 @@ async function selectAccount(userId: string, sizeBytes: bigint, reservedBytesByA
     return selected
   }
 
+  // Plans are hints. A changed quota, policy or folder binding takes precedence.
+  if (plannedAccountId) {
+    const planned = eligible.find(entry => entry.account.id === plannedAccountId && entry.availableBytes !== null)
+    if (planned) return planned.account
+  }
+
   return eligible
     .sort((a, b) => {
       if (a.availableBytes === null && b.availableBytes === null) return a.account.provider === 's3' ? -1 : 1
@@ -121,6 +157,8 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
     const busboy = Busboy({ headers: req.headers, limits: { files: 25, fileSize: env.MAX_UPLOAD_BYTES } })
     const fields: { sizeBytes?: bigint; fileName?: string; mimeType?: string; folderId?: string } = {}
     let batchMeta: UploadMeta[] | null = null
+    let batchAccounts: Promise<Accounts> | undefined
+    let batchPlan: Promise<string[] | null> | undefined
     let responded = false
     let fileSeen = false
     const reservedBytesByAccount = new Map<string, bigint>()
@@ -170,7 +208,20 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
           }
         }
 
-        const account = await selectAccount(req.user!.id, meta.sizeBytes, reservedBytesByAccount, targetAccountId)
+        // Keep one quota snapshot for the batch. A background sync after file
+        // one must not subtract its bytes a second time on top of reservations.
+        const accounts = targetAccountId
+          ? await loadAccounts(req.user!.id, targetAccountId)
+          : await (batchAccounts ??= loadAccounts(req.user!.id))
+        let plannedId: string | undefined
+        if (!targetAccountId && batchMeta && batchMeta.length <= 25 &&
+            batchMeta.every(item => item.folderId === meta.folderId)) {
+          batchPlan ??= planBatch(req.user!.id, accounts, batchMeta.map(item => item.sizeBytes))
+          plannedId = (await batchPlan)?.[batchMeta.indexOf(meta)]
+        }
+        const account = await selectAccount(req.user!.id, accounts, meta.sizeBytes, {
+          targetAccountId, plannedAccountId: plannedId, reservedBytesByAccount,
+        })
         if (!account) {
           fileStream.resume()
           failed.push({ fileName, code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: 'No connected storage account has enough space for this upload.' })
@@ -300,6 +351,73 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
 
 uploadRouter.post('/', requireAuth, handleUpload)
 
+// Advisory only. Resumable init still checks account ownership, folder and quota.
+uploadRouter.post('/plan', requireAuth, async (req: AuthRequest, res, next) => {
+  try {
+    const { sizes, folderId } = z.object({
+      sizes: z.array(z.string().regex(/^\d{1,20}$/)).min(2).max(1000),
+      folderId: z.string().min(1).nullish(),
+    }).parse(req.body)
+    const userId = req.user!.id
+    if (folderId) {
+      const folder = await prisma.folder.findFirstOrThrow({ where: { id: folderId, userId, deletedAt: null } })
+      if (folder.connectedAccountId) return res.json({ targets: null })
+    }
+    const accounts = await loadAccounts(userId)
+    return res.json({ targets: await planBatch(userId, accounts, sizes.map(size => BigInt(size))) })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+function formatSpace(bytes: bigint) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = Number(bytes)
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit++
+  }
+  return `${Number(value.toFixed(2))} ${units[unit]}`
+}
+
+async function noSpaceMessage(userId: string, accounts: Accounts, size: bigint) {
+  const drives = accounts.flatMap(account => {
+    const free = account.storageAccount?.availableBytes
+    return account.provider === 'google_drive' && free != null ? [{ id: account.id, email: account.email, total: account.storageAccount?.totalBytes, free }] : []
+  }).sort((a, b) => Number(b.free - a.free))
+  const [largest, second] = drives
+  if (!largest || drives.length !== accounts.length) return 'No connected storage account has enough space.'
+
+  const totalFree = drives.reduce((sum, drive) => sum + (drive.free > 0n ? drive.free : 0n), 0n)
+  const message = `This ${formatSpace(size)} file needs one drive. The largest available space is ${formatSpace(largest.free > 0n ? largest.free : 0n)} (${formatSpace(totalFree)} total).`
+  if (!second || largest.free + second.free < size) return message
+
+  // Try both directions: only one account might have suitable files.
+  for (const [source, receiver] of [[largest, second], [second, largest]]) {
+    if (size > (source.total ?? 0n)) continue
+    const shortfall = size - source.free
+    // Check a bounded sample of indexed files without active 9Drive links.
+    // Provider permissions and ownership cannot be inferred from the index.
+    const candidates = await prisma.file.findMany({
+      where: {
+        userId, connectedAccountId: source.id, provider: 'google_drive', status: 'active', deletedAt: null,
+        sizeBytes: { gt: 0n, lte: receiver.free }, shares: { none: { enabled: true } },
+        NOT: { mimeType: { startsWith: 'application/vnd.google-apps.' } },
+        OR: [{ folderId: null }, { folder: { connectedAccountId: null, deletedAt: null } }],
+      },
+      select: { name: true, sizeBytes: true },
+      orderBy: [{ sizeBytes: 'desc' }, { id: 'asc' }],
+      take: 100,
+    })
+    const files = suggestRelocation(candidates, shortfall, receiver.free)
+    if (!files.length) continue
+    const names = files.map(f => `“${f.name}” (${formatSpace(f.sizeBytes)})`).join(' and ')
+    return message + ` Moving ${names} from ${source.email} to ${receiver.email} could free enough space. Check ownership and sharing first. No files were moved.`
+  }
+  return message
+}
+
 // Resumable upload endpoints
 
 // 1. Initialize resumable session
@@ -310,7 +428,8 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
       mimeType: z.string().min(1),
       sizeBytes: z.string(),
       folderId: z.string().nullable().optional(),
-      targetAccountId: z.string().nullable().optional()
+      targetAccountId: z.string().nullable().optional(),
+      plannedAccountId: z.string().min(1).optional(),
     }).parse(req.body)
 
     const sizeBytes = BigInt(body.sizeBytes)
@@ -326,8 +445,12 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
       }
     }
 
-    const account = await selectAccount(req.user!.id, sizeBytes, undefined, targetAccountId)
-    if (!account) return res.status(400).json({ code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: 'No connected storage account has enough space.' })
+    const accounts = await loadAccounts(req.user!.id, targetAccountId)
+    const account = await selectAccount(req.user!.id, accounts, sizeBytes, { targetAccountId, plannedAccountId: body.plannedAccountId })
+    if (!account) {
+      const message = await noSpaceMessage(req.user!.id, accounts, sizeBytes)
+      return res.status(400).json({ code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message })
+    }
 
     if (account.provider !== 'google_drive') {
       const session = await prisma.uploadSession.create({
